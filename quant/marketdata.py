@@ -336,6 +336,87 @@ class MarketData:
             return df[df["公告日"] >= cutoff]
         return self._try("减持", [("东方财富", em)])
 
+    # ---------------------------------------------------------- 回购
+    def repurchase(self, days: int = 30) -> set | None:
+        """近 N 天有回购公告的股票代码集合（东方财富，全市场，较慢）。"""
+        def em():
+            df = self._call("stock_repurchase_em")
+            df = df.rename(columns={"股票代码": "code", "最新公告日期": "date"})
+            df["code"] = df["code"].map(norm_code)
+            df["date"] = pd.to_datetime(df["date"], errors="coerce")
+            cutoff = pd.Timestamp(now_cn().date() - timedelta(days=days))
+            return set(df.loc[df["date"] >= cutoff, "code"].dropna().unique())
+        return self._try("回购", [("东方财富", em)])
+
+    # ---------------------------------------------------------- 资金面
+    def liquidity(self) -> dict | None:
+        """资金面松紧：Shibor 隔夜/1周 + 回购定盘利率 FR001/FR007，取最近值。"""
+        out = {}
+        try:
+            df = self._call("macro_china_shibor_all")
+            r = df.iloc[-1]
+            out["Shibor隔夜%"] = pd.to_numeric(r.get("O/N-定价"), errors="coerce")
+            out["Shibor1周%"] = pd.to_numeric(r.get("1W-定价"), errors="coerce")
+            self.status["Shibor"] = "东方财富"
+        except Exception as e:  # noqa: BLE001
+            self.status["Shibor"] = f"失败:{str(e)[:40]}"
+        try:
+            df = self._call("repo_rate_query", symbol="回购定盘利率")
+            r = df.iloc[-1]
+            out["FR001%"] = pd.to_numeric(r.get("FR001"), errors="coerce")
+            out["FR007%"] = pd.to_numeric(r.get("FR007"), errors="coerce")
+            self.status["回购利率"] = "东方财富"
+        except Exception as e:  # noqa: BLE001
+            self.status["回购利率"] = f"失败:{str(e)[:40]}"
+        return out or None
+
+    # ---------------------------------------------------------- 融资融券
+    def margin_lookup(self, day: str) -> dict | None:
+        """个股融资融券余额环比变化（T+1 发布，用最近两个已收盘交易日）。
+
+        返回 {code: {"融资余额变化%": float, "融券余量变化%": float}}；拿不到返回 None。
+        """
+        def fetch(d: str) -> pd.DataFrame | None:
+            frames = []
+            for src, name, code_col in (("沪", "stock_margin_detail_sse", "标的证券代码"),
+                                        ("深", "stock_margin_detail_szse", "证券代码")):
+                try:
+                    df = self._call(name, date=d)
+                    df = df.rename(columns={code_col: "code", "融资余额": "rz", "融券余量": "rq"})
+                    df = _num(df[["code", "rz", "rq"]].copy(), ["rz", "rq"])
+                    df["code"] = df["code"].map(norm_code)
+                    if len(df):
+                        frames.append(df)
+                        self.status[f"融资融券:{src}"] = "东方财富"
+                except Exception as e:  # noqa: BLE001
+                    self.status[f"融资融券:{src}"] = f"失败:{str(e)[:40]}"
+            return pd.concat(frames, ignore_index=True) if frames else None
+
+        d = parse_day(day)
+        got = []
+        for _ in range(8):
+            df = fetch(d.strftime("%Y%m%d"))
+            if df is not None:
+                got.append(df)
+                if len(got) >= 2:
+                    break
+            d = last_trade_day(d)
+        if len(got) < 2:
+            return None
+        cur, prev = got[0], got[1]
+        prev = prev.set_index("code")[["rz", "rq"]]
+        out = {}
+        for _, r in cur.iterrows():
+            code = r["code"]
+            if code not in prev.index:
+                continue
+            p = prev.loc[code]
+            rz_chg = (r["rz"] / p["rz"] - 1) * 100 if p["rz"] else np.nan
+            rq_chg = (r["rq"] / p["rq"] - 1) * 100 if p["rq"] else np.nan
+            out[code] = {"融资余额变化%": round(rz_chg, 2) if pd.notna(rz_chg) else None,
+                         "融券余量变化%": round(rq_chg, 2) if pd.notna(rq_chg) else None}
+        return out
+
     def status_table(self) -> pd.DataFrame:
         rows = [{"数据": k, "来源/状态": v} for k, v in self.status.items() if ":" not in k]
         per_stock = {}

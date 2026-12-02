@@ -3,7 +3,7 @@
 两个模型，每天都会计算、分别保存与复盘，方便用实盘结果比较：
 
 1) rule  反转规则（默认）
-   依据 2025-04 ~ 2026-09 中证500 真实数据的因子检验：下列指标越“强”，次日表现越差
+   依据 2025-04 ~ 2026-09 中证500 真实数据的因子检验：下列指标越"强"，次日表现越差
      当日涨幅、K线实体、偏离20日线、20日涨幅、收盘相对均价、近5日放量、换手、波动率、RSI6
    对这 9 个指标做横截面反向排名取平均 → 得分 0~100。
 
@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 MODELS = {"short": "短线五只", "rule": "反转规则", "pattern": "尾盘回落型", "trend": "趋势回踩",
           "ml": "ML模型", "combo": "综合精选"}
 
-# 短线五只：综合所有模型，预测“明天大涨”（次日收盘涨幅 ≥ big_move）的概率并排名。止盈止损由用户自己决定。
+# 短线五只：综合所有模型，预测"明天大涨"（次日收盘涨幅 ≥ big_move）的概率并排名。止盈止损由用户自己决定。
 SHORT_DEFAULTS = {"top_n": 5, "big_move": 0.03,
                   "take_profit": 0.015, "stop_loss": -0.03, "max_days": 3,   # 仅 exit_returns 工具函数使用
                   "market_drop_5d": -0.03}
@@ -67,6 +67,8 @@ DEFAULTS = {
     "min_amount_pct": 0.3,     # 剔除成交额最低的 30%
     "cost": 0.0015,            # 回测往返交易成本
     "min_price": 2.0,          # 股价低于 2 元剔除（接近 1 元面值退市线）
+    "exclude_downtrend": True, # 反转/综合选股剔除 ma20<ma60 的下跌趋势股（不接飞刀）
+    "market_regime": True,     # 市场等权指数处于上涨趋势时抑制反转模型（动量占优）
     "ml": {
         "window": 120,         # 训练窗口（交易日）
         "retrain_every": 5,    # 回测时每隔几天重新训练（实盘每次运行都重新训练）
@@ -173,9 +175,7 @@ def tradable(feat: pd.DataFrame, p: dict) -> pd.DataFrame:
 def score_cross_section(feat: pd.DataFrame, p: dict) -> pd.DataFrame:
     """反转规则：按日期横截面打分，返回过滤后带 score(0~100) 的数据。"""
     x = tradable(feat, p)
-    ranks = x.groupby("date")[list(FACTORS)].rank(pct=True)
-    x["score"] = ((1 - ranks).mean(axis=1) * 100).round(1)
-    return x
+    return _rule_on(x, exclude_downtrend=p.get("exclude_downtrend", True))
 
 
 # ---------------------------- ML 模型 -------------------------------------
@@ -272,10 +272,11 @@ def short_rank(x: pd.DataFrame) -> pd.Series:
 PROB_FEATURES = None   # 运行时生成：k_* 量价特征 + 各模型信号
 
 
-def add_model_signals(x: pd.DataFrame) -> pd.DataFrame:
+def add_model_signals(x: pd.DataFrame, exclude_downtrend: bool = True) -> pd.DataFrame:
     """把各模型的结果变成特征：反转分（池内排名）、是否满足尾盘回落型 / 趋势回踩条件。"""
     x = x.copy()
-    x["f_rule"] = _rule_on(x)["score"].groupby(x["date"]).rank(pct=True)
+    x["f_rule"] = _rule_on(x, exclude_downtrend=exclude_downtrend)["score"] \
+        .groupby(x["date"]).rank(pct=True).fillna(0.0)
     x["f_pat"] = pattern_score(x).notna().astype(float)
     x["f_trend"] = trend_score(x).notna().astype(float)
     return x
@@ -286,7 +287,7 @@ def prob_features() -> list:
 
 
 def fit_prob(train: pd.DataFrame, mp: dict, target: pd.Series):
-    """综合概率模型：梯度提升分类器，输出“明天满足 target”的概率。"""
+    """综合概率模型：梯度提升分类器，输出"明天满足 target"的概率。"""
     _require_sklearn()
     from sklearn.ensemble import HistGradientBoostingClassifier
     ok = target.notna()
@@ -302,7 +303,7 @@ def fit_prob(train: pd.DataFrame, mp: dict, target: pd.Series):
 def prob_today(panel: pd.DataFrame, asof, p: dict) -> pd.DataFrame:
     """用 asof 之前、标签已确定的数据训练，返回 asof 当天每只股票：明日上涨概率 p_up、明日大涨概率 p_big。"""
     mp, big = p["ml"], p["short"]["big_move"]
-    x = add_model_signals(panel)
+    x = add_model_signals(panel, exclude_downtrend=p.get("exclude_downtrend", True))
     dates = sorted(x["date"].unique())
     hist_dates = [d for d in dates if d < asof][:-1][-int(mp["window"]):]
     if len(hist_dates) < 40:
@@ -321,6 +322,21 @@ def market_5d(panel: pd.DataFrame) -> pd.Series:
     m = panel.groupby("date")["r1"].mean()
     idx = (1 + m.fillna(0)).cumprod()
     return idx / idx.shift(5) - 1
+
+
+def market_regime(panel: pd.DataFrame) -> pd.Series:
+    """股票池等权指数的趋势状态，返回 date -> 'up'/'down'/'flat'。
+
+    反转模型在上涨趋势里"越弱越好"的假设失效（动量占优，弱势股持续跑输），
+    而在下跌/震荡市里超跌反弹反而更常见，所以识别市场状态用于择时。
+    """
+    m = panel.groupby("date")["close"].mean().sort_index()
+    ma20 = m.rolling(20).mean()
+    ma60 = m.rolling(60).mean()
+    reg = pd.Series("flat", index=m.index)
+    reg[(m > ma20) & (ma20 > ma60)] = "up"
+    reg[(m < ma20) & (ma20 < ma60)] = "down"
+    return reg
 
 
 def _tags(r: pd.Series) -> str:
@@ -422,6 +438,10 @@ def pick_live(provider: BaseProvider, cfg: dict, spot: pd.DataFrame | None = Non
     if risky:
         print(f"  已剔除 ST/退市风险股 {len(risky)} 只", file=sys.stderr)
         panel = panel[~panel["code"].isin(risky)]
+    regime = market_regime(panel).get(asof, "flat") if p.get("market_regime", True) else "flat"
+    if regime == "up":
+        print(f"  ⚠ 市场处于上涨趋势（等权指数收盘 > MA20 > MA60），动量占优、弱势股易继续跑输，"
+              f"已抑制反转规则并下调其权重。", file=sys.stderr)
     results, errors = {}, {}
     if "ml" in models:
         panel = tradable(panel, p)
@@ -430,7 +450,7 @@ def pick_live(provider: BaseProvider, cfg: dict, spot: pd.DataFrame | None = Non
     if "short" in models:
         try:
             results["short"], results["_short_info"] = _short_live(panel, last, asof, p, names,
-                                                                  "ml" in models)
+                                                                  "ml" in models, regime=regime)
         except Exception as e:  # noqa: BLE001
             errors["short"] = str(e)
     if "trend" in models:
@@ -444,9 +464,13 @@ def pick_live(provider: BaseProvider, cfg: dict, spot: pd.DataFrame | None = Non
         results["pattern"] = _format(sc.sort_values("score", ascending=False)
                                      .head(int(p["top_n"])), names)
     if "rule" in models:
-        sc = score_cross_section(last, p) if "ml" not in models else _rule_on(last)
-        results["rule"] = _format(sc.sort_values("score", ascending=False).head(int(p["top_n"])),
-                                  names)
+        if p.get("market_regime", True) and regime == "up":
+            results["rule"] = pd.DataFrame()
+        else:
+            sc = score_cross_section(last, p) if "ml" not in models else \
+                _rule_on(last, exclude_downtrend=p.get("exclude_downtrend", True))
+            results["rule"] = _format(sc.sort_values("score", ascending=False)
+                                      .head(int(p["top_n"])), names)
     if "ml" in models:
         try:
             sc = ml_score_today(panel, asof, p)
@@ -457,11 +481,15 @@ def pick_live(provider: BaseProvider, cfg: dict, spot: pd.DataFrame | None = Non
     return results, live_hist, errors
 
 
-def _short_live(panel, last, asof, p, names, with_ml: bool):
+def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"):
     sp = p["short"]
     base = last if with_ml else tradable(last, p)
+    if p.get("exclude_downtrend", True) and "trend_down" in base:
+        base = base[~base["trend_down"].fillna(False)]     # 剔除下跌趋势股（不接飞刀）
     x = base.copy()
-    x["s_rule"] = _rule_on(x)["score"]
+    x["s_rule"] = _rule_on(x, exclude_downtrend=p.get("exclude_downtrend", True))["score"]
+    if p.get("market_regime", True) and regime == "up":
+        x["s_rule"] = np.nan                              # 上涨市动量占优，反转不计入
     x["s_pat"] = pattern_score(x)
     x["s_trend"] = trend_score(x)
     x["s_ml"] = np.nan
@@ -470,7 +498,7 @@ def _short_live(panel, last, asof, p, names, with_ml: bool):
             x["s_ml"] = ml_score_today(panel, asof, p).set_index("code")["score"].reindex(x["code"]).values
         except Exception:  # noqa: BLE001
             pass
-    x["score"] = (short_rank(x) * 50).round(1)     # 换算到 0~100（没有 sklearn 时的备用排序）
+    x["score"] = (short_rank(x) * 50).round(1)     # 主排序：尾盘回落型优先（多模型投票），大涨概率仅作参考
     x["p_up"] = np.nan
     x["p_big"] = np.nan
     if with_ml:
@@ -478,9 +506,8 @@ def _short_live(panel, last, asof, p, names, with_ml: bool):
             pr = prob_today(panel, asof, p).set_index("code")
             x["p_up"] = pr["p_up"].reindex(x["code"]).values
             x["p_big"] = pr["p_big"].reindex(x["code"]).values
-            x["score"] = (x["p_big"] * 100).round(1)             # 按“明天大涨”概率排名
         except Exception as e:  # noqa: BLE001
-            log.warning("概率模型失败，改用多模型投票排序: %s", e)
+            log.warning("概率模型失败，仅用多模型投票排序: %s", e)
     m5 = float(market_5d(panel).get(asof, np.nan))
     top = x.sort_values("score", ascending=False).head(int(sp["top_n"]) * 3)   # 多取一些，留给风险过滤
     res = _format(top, names)
@@ -508,11 +535,17 @@ def _next_day_stats(pk: pd.DataFrame, big: float, pct) -> dict:
             "次日跌超3%比例%": pct((pk["ret_close"] <= -0.03).mean())}
 
 
-def _rule_on(x: pd.DataFrame) -> pd.DataFrame:
-    """对已经过滤过的数据直接计算反转得分。"""
+def _rule_on(x: pd.DataFrame, exclude_downtrend: bool = True) -> pd.DataFrame:
+    """对已经过滤过的数据直接计算反转得分。
+
+    exclude_downtrend=True 时，把处于下跌趋势（收盘 < MA20 且 MA20 < MA60）的股票得分置为 NaN，
+    让它们从反转名单里剔除——反转模型"越弱越好"的前提是短期超卖后的反弹，而不是一路下跌的飞刀。
+    """
     x = x.copy()
     ranks = x.groupby("date")[list(FACTORS)].rank(pct=True)
     x["score"] = ((1 - ranks).mean(axis=1) * 100).round(1)
+    if exclude_downtrend and "trend_down" in x:
+        x.loc[x["trend_down"].fillna(False).astype(bool), "score"] = np.nan
     return x
 
 
@@ -554,9 +587,10 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
     if test.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
+    reg = market_regime(pool)
     scores = {}
     if "rule" in models:
-        scores["rule"] = _rule_on(test)["score"]
+        scores["rule"] = _rule_on(test, exclude_downtrend=p.get("exclude_downtrend", True))["score"]
     if "pattern" in models:
         scores["pattern"] = pattern_score(test)
     if "trend" in models:
@@ -576,6 +610,22 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
             m = test["date"] == d
             pred[m] = model.predict(test.loc[m, ["k_" + f for f in ML_FEATURES]].values)
         scores["ml"] = pred
+
+    # 反转模型按市场状态分解（未做上涨市抑制，用于验证"上涨市反转不可靠"）
+    regime_tbl = None
+    if "rule" in scores:
+        rr = test.assign(score=scores["rule"]).dropna(subset=["score"])
+        rr["市场状态"] = rr["date"].map(reg).map({"up": "上涨市", "down": "下跌市", "flat": "震荡市"})
+        pk = rr.sort_values(["date", "score"], ascending=[True, False]).groupby("date") \
+            .head(int(p["top_n"]))
+        g = pk.groupby("市场状态")
+        regime_tbl = pd.DataFrame({
+            "样本数": g.size(),
+            "次日收盘平均%": g["ret_close"].mean().mul(100).round(2),
+            "次日收盘胜率%": g["ret_close"].apply(lambda s: (s > 0).mean() * 100).round(1),
+        }).reindex(["上涨市", "震荡市", "下跌市"])
+    if p.get("market_regime", True) and "rule" in scores:
+        scores["rule"] = scores["rule"].where(~test["date"].map(reg).eq("up"))
 
     bench = test.groupby("date")["ret_close"].mean()
     segs = np.array_split(np.array(sorted(test["date"].unique())), 3)
@@ -618,14 +668,18 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
     sp = p["short"]
     if all(f"o{k}" in test for k in (1, 2, 3)):
         t = test.dropna(subset=["c3"]).copy()
+        if p.get("exclude_downtrend", True) and "trend_down" in t:
+            t = t[~t["trend_down"].fillna(False)]     # 剔除下跌趋势股（不接飞刀）
         t["s_rule"] = scores["rule"] if "rule" in scores else np.nan
+        if p.get("market_regime", True):
+            t.loc[t["date"].map(reg).eq("up"), "s_rule"] = np.nan   # 上涨市动量占优，反转不计入
         t["s_pat"] = scores["pattern"] if "pattern" in scores else np.nan
         t["s_trend"] = scores["trend"] if "trend" in scores else np.nan
         t["s_ml"] = scores["ml"] if "ml" in scores else np.nan
         t["s_short"] = short_rank(t)
         t["p_up"] = np.nan
         if "ml" in models:
-            xs = add_model_signals(pool)
+            xs = add_model_signals(pool, exclude_downtrend=p.get("exclude_downtrend", True))
             didx = {d: i for i, d in enumerate(all_dates)}
             up_m = None
             big = sp["big_move"]
@@ -639,7 +693,7 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
                 pr = pd.Series(up_m.predict_proba(xs.loc[mx, prob_features()].values)[:, 1],
                                index=xs.loc[mx, "code"].values)
                 t.loc[mt, "p_up"] = pr.reindex(t.loc[mt, "code"]).values
-            t["s_prob"] = t["p_up"]          # p_up 列此处存的是“大涨概率”
+            t["s_prob"] = t["p_up"]          # p_up 列此处存的是"大涨概率"
             # 校准：预测大涨概率分档 vs 实际大涨比例
             tt = t.dropna(subset=["p_up"])
             bins = pd.qcut(tt["p_up"], 5, duplicates="drop")
@@ -654,7 +708,7 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
         mk = market_5d(pool)
         t["m5"] = t["date"].map(mk)
         rows = {}
-        for col, lab in (("s_prob", "短线五只（大涨概率模型）"), ("s_short", "多模型投票"),
+        for col, lab in (("s_short", "短线五只（尾盘回落优先）"), ("s_prob", "大涨概率模型（参考）"),
                          ("s_pat", "尾盘回落型"), ("s_rule", "反转规则"),
                          ("s_trend", "趋势回踩"), ("s_ml", "ML模型")):
             if col not in t or t[col].isna().all():
@@ -675,6 +729,7 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
     summary_df = pd.DataFrame(summary)
     summary_df.attrs["short"] = short_tbl
     summary_df.attrs["calib"] = calib_tbl
+    summary_df.attrs["regime"] = regime_tbl
     summary_df.index.name = f"{len(test_dates)}个交易日"
     return summary_df, pd.concat(trades, ignore_index=True), pd.DataFrame(curves)
 
@@ -705,7 +760,7 @@ def _list_pick_files(d: Path, model: str) -> list[tuple[pd.Timestamp, Path]]:
 
 def review(provider: BaseProvider, cfg: dict, spot: pd.DataFrame | None = None,
            max_files: int = 30, model: str = "rule") -> tuple[pd.DataFrame, pd.DataFrame]:
-    """复盘历史选股：每期选股在“下一个交易日”的开盘/最高/收盘表现（相对选股价）。"""
+    """复盘历史选股：每期选股在"下一个交易日"的开盘/最高/收盘表现（相对选股价）。"""
     d = Path(cfg["output_dir"]) / "tail_picks"
     today = pd.Timestamp(now_cn().date())
     files = [(day, f) for day, f in _list_pick_files(d, model) if day < today][-max_files:]

@@ -204,16 +204,18 @@ def test_reversal_scoring_prefers_weak_stock():
     rng = np.random.default_rng(3)
     base = 10 + rng.normal(0, 0.05, 100).cumsum()
     strong = _feat_df(np.r_[base, np.linspace(base[-1], base[-1] * 1.25, 20)], turnover=8)
-    weak = _feat_df(np.r_[base, np.linspace(base[-1], base[-1] * 0.85, 20)], turnover=1)
+    mild = _feat_df(np.r_[base, np.full(20, base[-1])], turnover=1)     # 横盘缩量（弱但未破位）
+    falling = _feat_df(np.r_[base, np.linspace(base[-1], base[-1] * 0.85, 20)], turnover=1)
     rows = []
-    for code, df in [("600001", strong), ("600002", weak), ("600003", _feat_df(np.r_[base, base[-20:]]))]:
+    for code, df in [("600001", strong), ("600002", mild), ("600003", falling)]:
         f = tail.stock_features(df, code).iloc[[-1]]
         rows.append(f)
     feat = pd.concat(rows)
     feat["date"] = feat.index
     sc = tail.score_cross_section(feat, {**tail.DEFAULTS, "min_amount_pct": 0})
     sc = sc.set_index("code")["score"]
-    assert sc["600002"] > sc["600001"]
+    assert sc["600002"] > sc["600001"]     # 横盘缩量比强势股得分高（反转偏好弱/冷清）
+    assert pd.isna(sc["600003"])           # 下跌趋势的飞刀被剔除
 
 
 def test_limit_up_excluded():
@@ -267,6 +269,7 @@ def test_ml_no_lookahead(cfg):
 
 def test_tail_pick_both_models_and_review(cfg):
     cfg["universe"]["min_amount"] = 0
+    cfg["tail"]["market_regime"] = False   # 关闭市场状态抑制，测试选股/复盘链路本身
     results, hist, errors = tail.pick_live(MockProvider(), cfg, universe="hs300")
     assert not errors
     for m in ("rule", "ml"):
@@ -414,12 +417,12 @@ def test_short_live_and_backtest(cfg):
     results, hist, errors = tail.pick_live(MockProvider(), cfg, universe="hs300")
     s = results["short"]
     assert len(s) >= 5 and {"明日大涨≥3%概率%", "明日上涨概率%", "入选依据"} <= set(s.columns)
-    assert s["明日大涨≥3%概率%"].between(0, 100).all() and s["明日大涨≥3%概率%"].is_monotonic_decreasing
+    assert s["明日大涨≥3%概率%"].between(0, 100).all() and s["得分"].is_monotonic_decreasing
     info = results["_short_info"]
     assert "market_5d" in info and isinstance(info["ok"], bool)
     summary, trades, curve = tail.backtest(MockProvider(), cfg, "hs300", days=120)
     st = summary.attrs["short"]
-    assert "短线五只（大涨概率模型）" in st.index and "股票池随机买" in st.index
+    assert "短线五只（尾盘回落优先）" in st.index and "股票池随机买" in st.index
     assert summary.attrs["calib"] is not None
     assert s["明日上涨概率%"].between(0, 100).all()
 

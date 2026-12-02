@@ -31,14 +31,18 @@ def collect_market(md: MarketData, spot: pd.DataFrame | None, day: str | None = 
     idx_tail = sentiment.tail_index_move(md.index_minute("sh000905"))
     basis = md.futures_basis(idx)
     sectors = md.sectors()
+    liq = md.liquidity()
+    if liq:
+        md.archive("liquidity", pd.DataFrame([liq]), day)
     score, level, notes = sentiment.temperature(stats, idx_tail, basis)
     for name, df in (("zt_pool", zt), ("zb_pool", zb), ("dt_pool", dt), ("zt_prev_pool", ztp),
                      ("index", idx), ("futures_basis", basis), ("sectors", sectors)):
         md.archive(name, df, day)
-    summary = pd.DataFrame([{**stats, "中证500尾盘%": idx_tail, "温度分": score, "情绪": level}])
+    summary = pd.DataFrame([{**stats, **(liq or {}), "中证500尾盘%": idx_tail, "温度分": score,
+                             "情绪": level}])
     md.archive("market_summary", summary, day)
     return {"stats": stats, "score": score, "level": level, "notes": notes, "index": idx,
-            "idx_tail": idx_tail, "basis": basis, "sectors": sectors,
+            "idx_tail": idx_tail, "basis": basis, "sectors": sectors, "liquidity": liq,
             "hot": sentiment.main_sectors(sectors), "zt": zt,
             "industry": sentiment.stock_industry_map(zt)}
 
@@ -57,6 +61,14 @@ def market_text(m: dict) -> str:
     if m["basis"] is not None:
         lines.append("  股指期货升贴水：" + "  ".join(
             f"{r['品种']} {r['升贴水%']:+.2f}%" for _, r in m["basis"].iterrows()))
+    liq = m.get("liquidity")
+    if liq:
+        vals = [f"{k} {v:.2f}%" for k, v in liq.items() if pd.notna(v)]
+        if vals:
+            lines.append("  资金面：" + "  ".join(vals))
+        overnight = next((liq[k] for k in ("Shibor隔夜%", "FR001%") if pd.notna(liq.get(k))), None)
+        if overnight is not None and overnight > 2.0:
+            lines.append("  ⚠ 资金面偏紧（隔夜利率偏高），流动性收紧时注意控制仓位。")
     if m["hot"] is not None:
         lines.append("  今日最强板块：" + "、".join(
             f"{r['板块']}({r['涨跌幅']:+.1f}%)" for _, r in m["hot"].iterrows()))

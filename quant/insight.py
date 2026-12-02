@@ -69,10 +69,16 @@ def activity_features(df: pd.DataFrame | None) -> dict:
     last = c.iloc[-1]
     trend = ("多头" if ma5 > ma10 > ma20 and last > ma60 else
              "空头" if last < ma20 < ma60 else "震荡")
+    vr = v.iloc[-1] / v.iloc[-6:-1].mean() if v.iloc[-6:-1].mean() else np.nan
+    chg = (last / c.iloc[-2] - 1) * 100 if len(c) > 2 else 0.0
+    shape = ("放量上涨" if chg >= 1 and vr >= 1.5 else
+             "放量下跌" if chg <= -1 and vr >= 1.5 else
+             "缩量整理" if abs(chg) < 1 and vr < 0.8 else "")
     return {"趋势": trend, "20日涨幅%": round((last / c.iloc[-21] - 1) * 100, 1) if len(c) > 21 else None,
-            "量比": round(v.iloc[-1] / v.iloc[-6:-1].mean(), 2) if v.iloc[-6:-1].mean() else None,
+            "量比": round(vr, 2) if pd.notna(vr) else None,
             "换手%": round(float(df["turnover"].iloc[-1]), 2) if "turnover" in df else None,
             "成交额/5日均": round(a.iloc[-1] / a.iloc[-6:-1].mean(), 2) if a.iloc[-6:-1].mean() else None,
+            "量价形态": shape,
             "60日位置%": round(pos, 0),
             "位置": "低位" if pos < 30 else "高位" if pos > 80 else "中位"}
 
@@ -88,11 +94,15 @@ def lhb_features(seats: pd.DataFrame | None) -> dict:
     buy_side = seats[seats["方向"] == "买入"]
     top_share = (buy_side["买入"].max() / buy_side["买入"].sum()) if buy_side["买入"].sum() else np.nan
     inst_net, hot_net = s.loc[inst, "净额"].sum(), s.loc[hot, "净额"].sum()
+    net_buy = seats["买入"].fillna(0).sum() - seats["卖出"].fillna(0).sum()
+    quant = s["营业部"].astype(str).str.contains("量化|程序化|算法", na=False)
     return {"机构净额(万)": round(inst_net / 1e4, 0), "游资净额(万)": round(hot_net / 1e4, 0),
             "北向净额(万)": round(s.loc[north, "净额"].sum() / 1e4, 0),
+            "龙虎榜净买额(万)": round(net_buy / 1e4, 0),
             "买一占买五比例": round(top_share, 2) if pd.notna(top_share) else None,
             "一家独大": bool(top_share > 0.5) if pd.notna(top_share) else False,
-            "机构游资共振": bool(inst_net > 0 and hot_net > 0)}
+            "机构游资共振": bool(inst_net > 0 and hot_net > 0),
+            "量化席位": bool(quant.any())}
 
 
 def event_flags(code: str, notices, forecasts, unlocks, reductions, name: str = "",
@@ -149,16 +159,29 @@ def score_row(r: dict) -> tuple[float, list[str], list[str], bool]:
     mf = r.get("主力净占比%")
     adj(mf is not None and mf >= 5, 5, "主力净流入")
     adj(mf is not None and mf <= -8, -5, "主力大幅净流出")
+    super_net = r.get("超大单净流入(万)")
+    adj(super_net is not None and super_net > 0 and mf is not None and mf > 0, 4, "超大单+主力共振净流入")
+    rz = r.get("融资余额变化%")
+    adj(rz is not None and rz >= 5, 3, "融资余额增超5%")
+    rq = r.get("融券余量变化%")
+    adj(rq is not None and rq >= 20, -4, "融券余量增超20%")
     vr = r.get("量比")
     adj(vr is not None and vr >= 3, -4, "异常放量")
+    vp = r.get("量价形态", "")
+    adj(vp == "缩量整理", 3, "缩量整理，筹码稳定")
+    adj(vp == "放量下跌", -6, "放量下跌，可能出货")
     pos = r.get("位置")
     adj(pos == "低位", 5, "处于60日低位")
     adj(pos == "高位", -6, "处于60日高位")
     adj(bool(r.get("机构游资共振")), 6, "机构游资共振买入")
     adj(bool(r.get("一家独大")), -5, "龙虎榜一家独大")
+    net_buy = r.get("龙虎榜净买额(万)")
+    adj(net_buy is not None and net_buy > 5000, 4, "龙虎榜净买超5000万")
+    adj(bool(r.get("量化席位")), -2, "出现量化席位")
     inst = r.get("机构净额(万)")
     adj(inst is not None and inst < -1000, -5, "机构净卖出")
     adj(bool(r.get("在主线板块")), 4, "属于今日强势板块")
+    adj(bool(r.get("回购")), 3, "近期公司回购")
     adj(r.get("趋势") == "多头", 6, "均线多头趋势")
     adj(r.get("趋势") == "空头", -8, "空头排列（下跌趋势中）")
     r20 = r.get("20日涨幅%")
@@ -177,6 +200,16 @@ def evaluate(md: MarketData, candidates: pd.DataFrame, hist: dict, day: str,
              industry: dict, max_workers: int = 3) -> pd.DataFrame:
     """candidates 需含：代码 名称 现价 涨幅% 模型分 来源模型。"""
     lhb_codes = set(lhb["代码"]) if lhb is not None else set()
+    margin = None
+    try:
+        margin = md.margin_lookup(day)
+    except Exception:  # noqa: BLE001
+        margin = None
+    repurchase_codes = None
+    try:
+        repurchase_codes = md.repurchase()
+    except Exception:  # noqa: BLE001
+        repurchase_codes = None
 
     def one(row):
         code = norm_code(row["代码"])
@@ -191,11 +224,16 @@ def evaluate(md: MarketData, candidates: pd.DataFrame, hist: dict, day: str,
         if ff:
             r["主力净占比%"] = ff["主力净占比%"]
             r["主力净流入(万)"] = round(ff["主力净流入"] / 1e4, 0) if pd.notna(ff["主力净流入"]) else None
+            r["超大单净流入(万)"] = (round(ff["超大单净流入"] / 1e4, 0)
+                                    if pd.notna(ff.get("超大单净流入")) else None)
+        if margin:
+            r.update(margin.get(code, {}))
         r["上龙虎榜"] = code in lhb_codes
         if r["上龙虎榜"]:
             r.update(lhb_features(md.lhb_seats(code, day)))
         r["所属行业"] = industry.get(code) or md.industry(code)
         r["在主线板块"] = bool(r["所属行业"]) and r["所属行业"] in hot_sectors
+        r["回购"] = bool(repurchase_codes) and code in repurchase_codes
         r["风险事件"] = event_flags(code, events.get("notices"), events.get("forecasts"),
                                   events.get("unlocks"), events.get("reductions"),
                                   name=r.get("名称", ""), price=r.get("现价"))
@@ -215,7 +253,8 @@ def evaluate(md: MarketData, candidates: pd.DataFrame, hist: dict, day: str,
 
 
 DISPLAY_COLS = ["代码", "名称", "现价", "涨幅%", "综合分", "来源模型", "趋势", "20日涨幅%", "尾盘形态",
-                "大单主动买占比", "主力净占比%", "量比", "位置", "上龙虎榜", "加分项", "扣分项"]
+                "量价形态", "大单主动买占比", "主力净占比%", "超大单净流入(万)", "量比", "位置",
+                "上龙虎榜", "加分项", "扣分项"]
 
 
 def display(df: pd.DataFrame, top_n: int = 10) -> pd.DataFrame:

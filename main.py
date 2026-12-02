@@ -13,6 +13,7 @@
   python3 main.py tail -m ml                          # 以 ML 模型为主输出
   python3 main.py tail --fast                         # 只跑三个模型，跳过扩展数据评估
   python3 main.py market                              # 市场情绪温度（涨跌停/封板率/连板/升贴水/主线）
+  python3 main.py factors                             # 复盘各经验因子的次日命中率（校准综合评估权重）
   python3 main.py auction                             # 次日 9:25 后：竞价验证昨日选股
   加 --demo 可使用离线模拟数据体验全部功能
 """
@@ -229,6 +230,10 @@ def cmd_tail(args, cfg):
             if cal is not None:
                 print("\n【大涨概率模型校准：预测概率越高，实际大涨比例是否越高】\n")
                 print(cal.to_string())
+            reg = summary.attrs.get("regime")
+            if reg is not None:
+                print("\n【反转模型按市场状态分解（验证市场择时）】\n")
+                print(reg.to_string())
             print("\n【每日换仓（次日收盘卖出）对比】\n")
         print(summary.to_string())
         csv = out_dir / f"tail_backtest_trades_{stamp}.csv"
@@ -259,6 +264,10 @@ def cmd_tail(args, cfg):
 
     if not is_trading_time() and not args.demo:
         print("提示：当前不在交易时段，将使用最新行情（收盘后即为收盘数据）。")
+    _now_t = now_cn()
+    if is_trading_time() and (_now_t.hour, _now_t.minute) < (14, 30) and not args.demo:
+        print("⚠ 现在还不到 14:30：模型是按“尾盘/收盘数据”训练的，盘中早些时候运行，"
+              "当天的K线还没走完，名单每次运行都可能变，结果不可靠。建议 14:30 以后再运行。")
     spot = get_spot_safe(provider)
     if spot is None:
         print("⚠ 实时行情获取失败，将使用缓存中最近一个交易日的收盘数据。")
@@ -344,7 +353,7 @@ def cmd_tail(args, cfg):
     ok = bool(short_info and short_info["ok"])
     m5 = short_info["market_5d"] if short_info else float("nan")
     big_col = f"明日大涨≥{sp['big_move'] * 100:.0f}%概率%"
-    print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 {len(short)} 只（综合所有模型，按“明天大涨”概率排名）\n")
+    print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 {len(short)} 只（尾盘回落型优先，大涨概率仅作参考）\n")
     if short.empty:
         print("没有可用数据。")
     else:
@@ -367,8 +376,8 @@ def cmd_tail(args, cfg):
         if path:
             print(f"已保存: {path}（明天运行时自动复盘）")
     print(f"\n股票池近 5 日 {m5 * 100:+.1f}%。")
-    print(f"说明：“明日大涨概率”= 综合模型（四个模型的信号 + 20 个量价特征，每天重新训练）预测明天收盘涨幅 ≥"
-          f"{sp['big_move'] * 100:.0f}% 的概率。普通股票这个概率大约只有 1 成，排在前面的通常是 2~3 成；"
+    print(f"说明：短线精选按“尾盘回落型”条件优先排序（回测中胜率最高的形态），再综合反转/趋势/ML 的票数；"
+          f"“明日大涨概率”仅作参考列。普通股票大涨概率大约只有 1 成，排在前面的通常是 2~3 成；"
           "它是统计倾向，不是保证，大涨概率高的股票往往大跌概率也高。")
 
     ncfg = cfg["monitor"]["notify"]
@@ -452,6 +461,43 @@ def cmd_auction(args, cfg):
             print(f"{k}: {v}")
     print("说明：竞价额/昨日成交额 ≥5% 视为竞价放量。高开放量也可能高开低走，请结合开盘后 5–15 分钟走势判断。")
     print(DISCLAIMER)
+
+
+def cmd_factors(args, cfg):
+    """复盘 data/archive 里各经验因子的次日命中率，用于校准综合评估的权重。"""
+    from quant.factor_review import factor_review
+
+    provider = make_provider(cfg)
+    archive = Path(cfg["data"]["cache_dir"]).parent / "archive"
+    out_dir = Path(cfg["output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary, detail = factor_review(provider, archive, days=args.days, min_n=args.min_n)
+    if summary.empty:
+        print("\n没有可复盘的数据。请先在工作日 14:30 后运行 `python3 main.py tail` 积累归档。")
+        return
+    base_close = summary.attrs.get("base_close", float("nan"))
+    base_win = summary.attrs.get("base_win", float("nan"))
+    n_days = summary.attrs.get("n_days", 0)
+    n_valid = summary.attrs.get("n_valid", 0)
+    print(f"\n因子命中率复盘（{n_days} 个归档日 · {n_valid} 条已匹配次日收益的候选记录）\n")
+    print(f"  候选股整体基准：次日收盘平均 {base_close:+.2f}%，收涨占比 {base_win:.0f}%\n")
+    disp = summary.copy()
+    disp["方向"] = disp["方向"].map({"加分": "+", "扣分": "-"})
+    show_cols = [c for c in ("因子", "方向", "命中数", "覆盖天数", "命中次日收盘均%",
+                             "未命中次日收盘均%", "差值%", "命中次日最高均%", "命中收涨占比%",
+                             "方向一致") if c in disp.columns]
+    print(disp[show_cols].to_string(index=False))
+    has_data = summary[summary["命中数"] >= args.min_n]
+    if not has_data.empty:
+        ok = (has_data["方向一致"] == "符合").sum()
+        print(f"\n  命中数≥{args.min_n} 的因子 {len(has_data)} 个，其中方向符合打分的 {ok} 个。")
+    stamp = now_cn().strftime("%Y%m%d_%H%M")
+    csv = out_dir / f"factor_review_{stamp}.csv"
+    summary.to_csv(csv, index=False, encoding="utf-8-sig")
+    print(f"\n结果已保存: {csv}")
+    print("说明：差值=命中组次日收盘均值 − 未命中组；方向一致表示与打分方向相同（加分项差值为正、"
+          "扣分项差值为负）。样本只来自每天进入综合评估的候选股，数量少，仅作校准参考。")
+    print("\n" + DISCLAIMER)
 
 
 def cmd_check(args, cfg):
@@ -544,6 +590,10 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--fast", action="store_true", help="跳过扩展数据评估（只跑三个模型，更快）")
 
     sub.add_parser("check", help="测试各数据源是否可用")
+
+    f = sub.add_parser("factors", help="复盘各经验因子的次日命中率（校准综合评估权重）")
+    f.add_argument("--days", type=int, default=None, help="只看最近 N 个归档日（默认全部）")
+    f.add_argument("--min-n", type=int, default=3, help="判定因子有效的最小命中数（默认 3）")
     sub.add_parser("market", help="市场情绪温度：涨跌停、封板率、连板、期货升贴水、主线板块")
     a = sub.add_parser("auction", help="次日盘前验证（9:25 后运行）：竞价高低开、量能、弱转强、核按钮")
     a.add_argument("--day", help="要验证的选股日 YYYYMMDD（默认最近一次）")
@@ -560,7 +610,8 @@ def main(argv=None):
     cfg = load_config(args.config)
     {"strategies": cmd_strategies, "screen": cmd_screen, "monitor": cmd_monitor,
      "chart": cmd_chart, "update": cmd_update, "tail": cmd_tail,
-     "check": cmd_check, "market": cmd_market, "auction": cmd_auction}[args.cmd](args, cfg)
+     "check": cmd_check, "factors": cmd_factors, "market": cmd_market,
+     "auction": cmd_auction}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":
