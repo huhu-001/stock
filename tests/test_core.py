@@ -425,6 +425,29 @@ def test_short_live_and_backtest(cfg):
     assert "短线五只（尾盘回落优先）" in st.index and "股票池随机买" in st.index
     assert summary.attrs["calib"] is not None
     assert s["明日上涨概率%"].between(0, 100).all()
+    hold = summary.attrs["hold"]
+    assert hold is not None and "无闸门 · 持有2天" in hold.index and "股票池随机买 · 持有3天" in hold.index
+    assert {"平均毛收益%", "平均净收益%", "相对股票池超额%"} <= set(hold.columns)
+
+
+def test_relative_timing_gate_empties_picks(cfg):
+    """择时闸门开启（要求全池概率比基准高出很多）→ 空仓观望；默认关闭时不拦截。"""
+    cfg["universe"]["min_amount"] = 0
+    base, _, _ = tail.pick_live(MockProvider(), cfg, universe="hs300")
+    assert base["_short_info"]["watch"] is False and not base["short"].empty
+    cfg["tail"]["short"] = {**(cfg["tail"].get("short") or {}), "min_pool_edge": 0.5}
+    gated, _, _ = tail.pick_live(MockProvider(), cfg, universe="hs300")
+    assert gated["_short_info"]["watch"] is True and gated["short"].empty
+
+
+def test_hold_stats_charges_cost_once_per_trade():
+    pk = pd.DataFrame({"date": pd.to_datetime(["2026-01-05", "2026-01-06"]),
+                       "c2": [0.02, 0.04]})
+    pool = pd.DataFrame({"date": pk["date"], "c2": [0.01, 0.01]})
+    r = tail._hold_stats(pk, pool, 2, 0.0015)
+    assert r["平均毛收益%"] == pytest.approx(3.0) and r["平均净收益%"] == pytest.approx(2.85)
+    assert r["相对股票池超额%"] == pytest.approx(2.0)
+    assert r["累计净收益%(资金滚动)"] == pytest.approx((0.06 - 0.003) / 2 * 100)   # 两笔各扣一次成本，资金 1/2 滚动
 
 
 def test_plan_levels_and_table():

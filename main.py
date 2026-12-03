@@ -226,6 +226,10 @@ def cmd_tail(args, cfg):
         if short_tbl is not None:
             print(f"【{short_tbl.index.name}】\n")
             print(short_tbl.to_string())
+            hold_tbl = summary.attrs.get("hold")
+            if hold_tbl is not None:
+                print(f"\n【{hold_tbl.index.name}】\n")
+                print(hold_tbl.to_string())
             cal = summary.attrs.get("calib")
             if cal is not None:
                 print("\n【大涨概率模型校准：预测概率越高，实际大涨比例是否越高】\n")
@@ -253,6 +257,10 @@ def cmd_tail(args, cfg):
         st_tbl = summary.attrs.get("short")
         ext = [("短线卖法回测（" + st_tbl.index.name + "）", st_tbl.reset_index().rename(
             columns={st_tbl.index.name: "模型"}).astype(str))] if st_tbl is not None else []
+        ht = summary.attrs.get("hold")
+        if ht is not None:
+            ext.append(("持有天数与成本（" + ht.index.name + "）",
+                        ht.reset_index().rename(columns={ht.index.name: "策略"}).astype(str)))
         p = build_report("尾盘选股 · 历史回测", tbl, None, [], out_dir / f"tail_backtest_{stamp}.html",
                          subtitle=f"股票池 {args.universe} · {summary.index.name}", cfg=cfg,
                          extra_tables=ext,
@@ -354,16 +362,26 @@ def cmd_tail(args, cfg):
     m5 = short_info["market_5d"] if short_info else float("nan")
     watch = bool(short_info and short_info.get("watch"))
     pool_p_up = short_info.get("pool_p_up", float("nan")) if short_info else float("nan")
+    base_up = short_info.get("base_up", float("nan")) if short_info else float("nan")
+    pool_edge = short_info.get("pool_edge", float("nan")) if short_info else float("nan")
     big_col = f"明日大涨≥{sp['big_move'] * 100:.0f}%概率%"
     if short.empty:
         if watch:
-            print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 今日空仓观望：全池中位上涨概率 {pool_p_up * 100:.0f}%，"
-                  f"低于 {sp['min_pool_p_up'] * 100:.0f}%，模型整体看空，不推荐。\n")
+            print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 今日空仓观望：全池平均上涨概率 {pool_p_up * 100:.1f}%，"
+                  f"比近期基准（{base_up * 100:.1f}%）{pool_edge * 100:+.1f} 个百分点，"
+                  f"低于要求的 {sp['min_pool_edge'] * 100:+.1f}，模型整体偏空，不推荐。\n")
         else:
             print("没有可用数据。")
     else:
-        print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 {len(short)} 只（尾盘回落型优先，上涨概率≥"
-              f"{sp['min_p_up'] * 100:.0f}% 才推荐）\n")
+        gates = []
+        if sp.get("min_pool_edge") is not None:
+            gates.append(f"全池上涨概率较近期基准 {pool_edge * 100:+.1f} 个百分点（要求 ≥ "
+                         f"{sp['min_pool_edge'] * 100:+.1f}）")
+        if float(sp.get("min_p_up_pct") or 0) > 0:
+            gates.append(f"个股上涨概率排在池内前 {(1 - sp['min_p_up_pct']) * 100:.0f}%")
+        print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 {len(short)} 只（尾盘回落型优先；"
+              f"建议持有 {int(sp['hold_days'])} 个交易日再卖，依据 tail --backtest 的持有天数表）"
+              + ("；闸门：" + "，".join(gates) if gates else "") + "\n")
         from quant import plan
         table = plan.build_table(short, full, hist, big_col)
         add = ["板块", "参考买入区间", "明日参考止盈", "严格止损", "核心逻辑"]
