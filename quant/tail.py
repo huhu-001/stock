@@ -39,7 +39,9 @@ MODELS = {"short": "短线五只", "rule": "反转规则", "pattern": "尾盘回
 # 短线五只：综合所有模型，预测"明天大涨"（次日收盘涨幅 ≥ big_move）的概率并排名。止盈止损由用户自己决定。
 SHORT_DEFAULTS = {"top_n": 5, "big_move": 0.03,
                   "take_profit": 0.015, "stop_loss": -0.03, "max_days": 3,   # 仅 exit_returns 工具函数使用
-                  "market_drop_5d": -0.03}
+                  "market_drop_5d": -0.03,
+                  "min_p_up": 0.52,       # 概率闸门：明日上涨概率低于此值不推荐
+                  "min_pool_p_up": 0.50}  # 择时闸门：全池中位上涨概率低于此值 → 空仓观望
 RISK_NAME = r"ST|退"          # ST、*ST、退市整理股一律剔除
 
 # 尾盘回落型：由 2345 条量价规则的分段检验 + 随机对照总结而来（中证500，2025-12 ~ 2026-10）
@@ -509,7 +511,10 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
         except Exception as e:  # noqa: BLE001
             log.warning("概率模型失败，仅用多模型投票排序: %s", e)
     m5 = float(market_5d(panel).get(asof, np.nan))
+    pool_p_up = float(x["p_up"].median()) if with_ml and x["p_up"].notna().any() else np.nan
     top = x.sort_values("score", ascending=False).head(int(sp["top_n"]) * 3)   # 多取一些，留给风险过滤
+    if with_ml and pd.notna(pool_p_up):
+        top = top[top["p_up"] >= float(sp["min_p_up"])]    # 概率闸门：模型认为次日更可能下跌的不推荐
     res = _format(top, names)
     if not res.empty:
         src = []
@@ -521,7 +526,10 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
         res["入选依据"] = src
         res.insert(5, f"明日大涨≥{sp['big_move'] * 100:.0f}%概率%", (top["p_big"].values * 100).round(1))
         res.insert(6, "明日上涨概率%", (top["p_up"].values * 100).round(1))
-    info = {"market_5d": m5, "ok": pd.notna(m5) and m5 <= sp["market_drop_5d"], "params": sp}
+    info = {"market_5d": m5, "ok": pd.notna(m5) and m5 <= sp["market_drop_5d"],
+            "pool_p_up": pool_p_up,
+            "watch": pd.notna(pool_p_up) and pool_p_up < float(sp["min_pool_p_up"]),
+            "params": sp}
     return res, info
 
 
@@ -677,29 +685,34 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
         t["s_trend"] = scores["trend"] if "trend" in scores else np.nan
         t["s_ml"] = scores["ml"] if "ml" in scores else np.nan
         t["s_short"] = short_rank(t)
-        t["p_up"] = np.nan
+        t["p_up"] = np.nan          # 上涨概率：P(次日收盘 > 0)
+        t["p_big"] = np.nan         # 大涨概率：P(次日收盘 ≥ big_move)
         if "ml" in models:
             xs = add_model_signals(pool, exclude_downtrend=p.get("exclude_downtrend", True))
             didx = {d: i for i, d in enumerate(all_dates)}
-            up_m = None
+            up_m = big_m = None
             big = sp["big_move"]
-            print("  概率模型滚动训练…", file=sys.stderr, flush=True)
+            print("  概率模型滚动训练（上涨 + 大涨）…", file=sys.stderr, flush=True)
             for j, d in enumerate(sorted(t["date"].unique())):
                 i = didx[d]
-                if up_m is None or j % int(mp["retrain_every"]) == 0:
+                if big_m is None or j % int(mp["retrain_every"]) == 0:
                     tr = xs[xs["date"].isin(all_dates[max(0, i - 1 - int(mp["window"])):i - 1])]
-                    up_m = fit_prob(tr, mp, (tr["ret_close"] >= big).where(tr["ret_close"].notna()))
+                    up_m = fit_prob(tr, mp, (tr["ret_close"] > 0).where(tr["ret_close"].notna()))
+                    big_m = fit_prob(tr, mp, (tr["ret_close"] >= big).where(tr["ret_close"].notna()))
                 mt, mx = t["date"] == d, xs["date"] == d
-                pr = pd.Series(up_m.predict_proba(xs.loc[mx, prob_features()].values)[:, 1],
-                               index=xs.loc[mx, "code"].values)
-                t.loc[mt, "p_up"] = pr.reindex(t.loc[mt, "code"]).values
-            t["s_prob"] = t["p_up"]          # p_up 列此处存的是"大涨概率"
+                idx = xs.loc[mx, "code"].values
+                feat = xs.loc[mx, prob_features()].values
+                t.loc[mt, "p_up"] = pd.Series(up_m.predict_proba(feat)[:, 1], index=idx) \
+                    .reindex(t.loc[mt, "code"]).values
+                t.loc[mt, "p_big"] = pd.Series(big_m.predict_proba(feat)[:, 1], index=idx) \
+                    .reindex(t.loc[mt, "code"]).values
+            t["s_prob"] = t["p_big"]          # 大涨概率（参考列）
             # 校准：预测大涨概率分档 vs 实际大涨比例
-            tt = t.dropna(subset=["p_up"])
-            bins = pd.qcut(tt["p_up"], 5, duplicates="drop")
+            tt = t.dropna(subset=["p_big"])
+            bins = pd.qcut(tt["p_big"], 5, duplicates="drop")
             calib = tt.groupby(bins, observed=True).agg(
-                预测大涨概率=("p_up", "mean"), 实际大涨比例=("ret_close", lambda s: (s >= big).mean()),
-                样本数=("p_up", "size"))
+                预测大涨概率=("p_big", "mean"), 实际大涨比例=("ret_close", lambda s: (s >= big).mean()),
+                样本数=("p_big", "size"))
             calib = (calib.assign(预测大涨概率=lambda d: (d["预测大涨概率"] * 100).round(1),
                                   实际大涨比例=lambda d: (d["实际大涨比例"] * 100).round(1))
                      .reset_index(drop=True))
@@ -720,6 +733,19 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
                 if pk.empty:
                     continue
                 rows[lab + ("·大盘急跌后" if gate else "")] = _next_day_stats(pk, sp["big_move"], pct)
+        if "ml" in models and t["p_up"].notna().any():
+            for gate_name, pool_gate in (("短线五只·概率闸门", False),
+                                         ("短线五只·概率+择时闸门", True)):
+                tt = t.copy()
+                if pool_gate:
+                    med = tt.groupby("date")["p_up"].median()
+                    tt = tt[~tt["date"].isin(med[med < float(sp["min_pool_p_up"])].index)]
+                tt = tt[tt["p_up"] >= float(sp["min_p_up"])]
+                pk = tt.dropna(subset=["s_short"]).sort_values(["date", "s_short"],
+                                                               ascending=[True, False]) \
+                    .groupby("date").head(int(sp["top_n"]))
+                if not pk.empty:
+                    rows[gate_name] = _next_day_stats(pk, sp["big_move"], pct)
         rows["股票池随机买"] = _next_day_stats(t, sp["big_move"], pct)
         short_df = pd.DataFrame(rows).T
         short_df.index.name = f"每天前{sp['top_n']}只 · 次日表现（大涨=收盘涨≥{sp['big_move'] * 100:.0f}%）"

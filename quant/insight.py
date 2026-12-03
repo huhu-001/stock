@@ -1,10 +1,10 @@
 """个股综合评估：在模型候选股的基础上，补充尾盘分时、大单、资金流、活跃度、位置、龙虎榜、事件风险，
 得到“综合精选”。
 
-打分是经验规则（初始权重，尚未经过历史检验）。所有原始数据每天归档到 data/archive，
-攒够几周后可以用 `python3 main.py tail --backtest` 之外的复盘结果来校准权重。
-注意：在本项目已检验过的日线数据里，“尾盘强势、收在高位”的股票次日反而偏弱，
-所以这里把尾盘急拉视为风险项，而“站稳均价线”只给小幅加分。
+打分是经验规则，权重已根据 factor_review 的次日命中率复盘校准（见 quant/factor_review.py）。
+所有原始数据每天归档到 data/archive，复盘会持续检验每个因子的方向。
+注意：近期复盘显示动量占优——60日低位/尾盘站稳均价线的股票次日偏弱（已转为扣分），
+60日高位反而偏强（已转为加分）；方向随市场状态漂移，需持续用 factor_review 校准，样本少时勿过拟合。
 """
 from __future__ import annotations
 
@@ -152,7 +152,7 @@ def score_row(r: dict) -> tuple[float, list[str], list[str], bool]:
     adj(shape.startswith("放量尾盘跳水"), -15, "放量跳水")
     adj(shape == "尾盘跳水", -8, "尾盘跳水")
     above, vw = r.get("尾盘站上均价线比例"), r.get("收盘相对均价%")
-    adj(above is not None and above >= 0.6 and vw is not None and vw >= 0, 4, "尾盘站稳均价线")
+    adj(above is not None and above >= 0.6 and vw is not None and vw >= 0, -4, "尾盘站稳均价线（近期次日偏弱）")
     bo = r.get("大单主动买占比")
     adj(bo is not None and bo >= 0.6, 6, "大单主动买入为主")
     adj(bo is not None and bo <= 0.4, -6, "大单主动卖出为主")
@@ -171,8 +171,8 @@ def score_row(r: dict) -> tuple[float, list[str], list[str], bool]:
     adj(vp == "缩量整理", 3, "缩量整理，筹码稳定")
     adj(vp == "放量下跌", -6, "放量下跌，可能出货")
     pos = r.get("位置")
-    adj(pos == "低位", 5, "处于60日低位")
-    adj(pos == "高位", -6, "处于60日高位")
+    adj(pos == "低位", -5, "处于60日低位（近期超跌不反弹）")
+    adj(pos == "高位", 6, "处于60日高位（动量占优）")
     adj(bool(r.get("机构游资共振")), 6, "机构游资共振买入")
     adj(bool(r.get("一家独大")), -5, "龙虎榜一家独大")
     net_buy = r.get("龙虎榜净买额(万)")

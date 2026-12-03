@@ -352,11 +352,18 @@ def cmd_tail(args, cfg):
         short["排名"] = range(1, len(short) + 1)
     ok = bool(short_info and short_info["ok"])
     m5 = short_info["market_5d"] if short_info else float("nan")
+    watch = bool(short_info and short_info.get("watch"))
+    pool_p_up = short_info.get("pool_p_up", float("nan")) if short_info else float("nan")
     big_col = f"明日大涨≥{sp['big_move'] * 100:.0f}%概率%"
-    print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 {len(short)} 只（尾盘回落型优先，大涨概率仅作参考）\n")
     if short.empty:
-        print("没有可用数据。")
+        if watch:
+            print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 今日空仓观望：全池中位上涨概率 {pool_p_up * 100:.0f}%，"
+                  f"低于 {sp['min_pool_p_up'] * 100:.0f}%，模型整体看空，不推荐。\n")
+        else:
+            print("没有可用数据。")
     else:
+        print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 {len(short)} 只（尾盘回落型优先，上涨概率≥"
+              f"{sp['min_p_up'] * 100:.0f}% 才推荐）\n")
         from quant import plan
         table = plan.build_table(short, full, hist, big_col)
         add = ["板块", "参考买入区间", "明日参考止盈", "严格止损", "核心逻辑"]
@@ -385,7 +392,7 @@ def cmd_tail(args, cfg):
         ncfg = {**ncfg, "macos": False, "webhook": {}}
     n = Notifier(ncfg, out_dir / "alerts.log")
     if short.empty:
-        n.send("短线五只", "没有可用数据", "info")
+        n.send("短线五只", "今日空仓观望（模型整体看空）" if watch else "没有可用数据", "info")
     else:
         body = "；".join(f"{r['名称']}({r['代码']}) 大涨概率{r.get(big_col, '')}%"
                         for _, r in short.iterrows())

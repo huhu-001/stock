@@ -1,7 +1,14 @@
 {
   "permissions": {
     "allow": [
-      "Bash(python3 -c ' *)"
+      "Bash(python3 -c ' *)",
+      "Bash(python3 -m py_compile quant/tail.py quant/insight.py main.py)",
+      "Bash(python3 -c \"import yaml; yaml.safe_load\\(open\\('config.yaml'\\)\\); print\\('OK: config.yaml valid'\\)\")",
+      "Bash(python3 -c \"import quant.tail as t; print\\('SHORT_DEFAULTS min_p_up:', t.SHORT_DEFAULTS['min_p_up'], 'min_pool_p_up:', t.SHORT_DEFAULTS['min_pool_p_up']\\); print\\('params sample:', {k: t.params\\({'tail': {'short': {}}}\\)['short'][k] for k in \\('min_p_up','min_pool_p_up'\\)}\\)\")",
+      "Bash(python3 -c \"import sklearn; print\\('sklearn', sklearn.__version__\\)\")",
+      "Bash(python3 -c \"import plotly; print\\('plotly', plotly.__version__\\)\")",
+      "Bash(python3 -m py_compile quant/tail.py)",
+      "Bash(python3 -c \"import quant.tail as t; print\\('import OK; backtest fn:', callable\\(t.backtest\\)\\); print\\('defaults:', t.SHORT_DEFAULTS.get\\('min_p_up'\\), t.SHORT_DEFAULTS.get\\('min_pool_p_up'\\)\\)\")"
     ]
   }
 }
