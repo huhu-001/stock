@@ -17,7 +17,7 @@ output_dir: output             # 选股结果 / 报告 / 提醒日志输出目�
 universe:
   exclude_st: true             # 剔除 ST / *ST / 退市整理
   exclude_bj: true             # 剔除北交所 (8xxxxx / 4xxxxx / 92xxxx)
-  exclude_kcb: false           # 剔除科创板 (688xxx)
+  exclude_kcb: true            # 剔除科创板 (688xxx / 689xxx)
   exclude_cyb: true            # 剔除创业板 (300xxx / 301xxx)。港股、B 股始终不包含
   min_amount: 100000000        # 最低当日成交额（元），过滤流动性差的股票
   min_total_mv: 3000000000     # 最低总市值（元）
@@ -67,8 +67,8 @@ tail:
   exclude_downtrend: true      # 反转/综合选股剔除 ma20<ma60 的下跌趋势股（不接飞刀）
   market_regime: true          # 按市场状态开关反转模型（见 reversal_regimes）
   reversal_regimes: []         # 反转规则允许生效的市场状态（up/flat/down）。[] = 全部关闭（回测无超额）
-  short:                       # 短线五只：尾盘回落型优先排序，再综合其他模型票数（大涨概率仅作参考列）
-    top_n: 10
+  short:                       # 短线精选（Top 5 精简版）：纯尾盘回落型 + 剔除空头排列 + 低波动，宁缺毋滥
+    top_n: 5
     big_move: 0.03             # “大涨”的定义：次日收盘涨幅 ≥ 3%
     hold_days: 2               # 建议持有交易日数（回测：持有 2 天超额最好，成本摊得最薄）
     max_vol_pct: 0.8           # 剔除 20 日波动率排在池内最高的 20%（控制单票暴雷风险）

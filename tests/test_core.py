@@ -416,7 +416,7 @@ def test_short_live_and_backtest(cfg):
     cfg["universe"]["min_amount"] = 0
     results, hist, errors = tail.pick_live(MockProvider(), cfg, universe="hs300")
     s = results["short"]
-    assert len(s) >= 5 and {"明日大涨≥3%概率%", "明日上涨概率%", "入选依据"} <= set(s.columns)
+    assert len(s) >= 1 and {"明日大涨≥3%概率%", "明日上涨概率%", "入选依据"} <= set(s.columns)
     assert s["明日大涨≥3%概率%"].between(0, 100).all() and s["得分"].is_monotonic_decreasing
     info = results["_short_info"]
     assert "market_5d" in info and isinstance(info["ok"], bool)
@@ -497,7 +497,8 @@ def test_short_rank_drops_high_vol_and_ignores_ml():
     })
     s1 = tail.short_rank(x, max_vol_pct=0.8)
     assert pd.isna(s1.iloc[4])          # 高波动剔除，即便命中回落也不入选
-    assert s1.iloc[1] > s1.iloc[0] > s1.iloc[2] > s1.iloc[3]  # 回落+趋势 > 回落 > 趋势 > 无命中
+    assert pd.isna(s1.iloc[2]) and pd.isna(s1.iloc[3])   # 未命中尾盘回落型不入选（宁缺毋滥）
+    assert s1.iloc[0] == pytest.approx(80.0) and s1.iloc[1] == pytest.approx(70.0)  # 严格按 s_pat 降序
     # 改 s_ml 不应影响 short_rank
     x2 = x.assign(s_ml=[99.0, 1.0, 1.0, 1.0, 1.0])
     assert s1.equals(tail.short_rank(x2, max_vol_pct=0.8))

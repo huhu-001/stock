@@ -107,6 +107,8 @@ def _resolve_universe_raw(provider: BaseProvider, cfg: dict, universe: str,
         if spot is not None:
             allowed = set(apply_universe_filters(spot, u)["code"])
             codes = [c for c in codes if c in allowed]
+        else:
+            codes = [c for c in codes if code_allowed(c, u)]
         return codes
     if key == "all":
         if spot is None:

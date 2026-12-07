@@ -325,7 +325,7 @@ def cmd_tail(args, cfg):
         from quant.marketdata import MarketData
         md = MarketData(Path(cfg["data"]["cache_dir"]).parent / "archive",
                         big_order_amount=float(cfg.get("deep", {}).get("big_order_amount", 2e5)))
-        cand = dict(results)
+        cand = dict(results) if args.verbose_models else {}
         if short_all is not None:
             cand["short"] = short_all
         try:
@@ -379,18 +379,22 @@ def cmd_tail(args, cfg):
                          f"{sp['min_pool_edge'] * 100:+.1f}）")
         if float(sp.get("min_p_up_pct") or 0) > 0:
             gates.append(f"个股上涨概率排在池内前 {(1 - sp['min_p_up_pct']) * 100:.0f}%")
-        print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 {len(short)} 只（尾盘回落型优先；"
-              f"建议持有 {int(sp['hold_days'])} 个交易日再卖，依据 tail --backtest 的持有天数表）"
+        print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 Top {len(short)}（纯尾盘回落型 + 剔除空头与高波动；"
+              f"建议持有 {int(sp['hold_days'])} 个交易日再卖）"
               + ("；闸门：" + "，".join(gates) if gates else "") + "\n")
         from quant import plan
         table = plan.build_table(short, full, hist, big_col)
         add = ["板块", "参考买入区间", "明日参考止盈", "严格止损", "核心逻辑"]
         short = short.drop(columns=[c for c in add if c in short.columns]).merge(
             table[["代码"] + add], on="代码", how="left")
-        # 原有字段 + 新增字段
-        cols = [c for c in ("排名", "代码", "名称", "板块", "现价", "涨幅%", big_col, "明日上涨概率%",
-                            "参考买入区间", "明日参考止盈", "严格止损", "入选依据", "趋势", "尾盘形态",
-                            "20日涨幅%", "特征", "核心逻辑") if c in short.columns]
+        # 统一列顺序（终端 / CSV / HTML 一致）：得分后面紧跟 明日参考止盈、严格止损、参考买入区间
+        front = ("排名", "代码", "名称", "现价", "涨幅%", "得分",
+                 "明日参考止盈", "严格止损", "参考买入区间",
+                 "换手%", "趋势", "尾盘形态", "入选依据",
+                 big_col, "明日上涨概率%", "20日涨幅%", "距20日线%", "板块", "特征", "核心逻辑")
+        cols = [c for c in front if c in short.columns]
+        rest = [c for c in short.columns if c not in cols]
+        short = short[cols + rest]
         print(short[cols].to_string(index=False))
         csv = out_dir / f"短线精选_{now_cn():%Y%m%d}.csv"
         short[cols].to_csv(csv, index=False, encoding="utf-8-sig")
@@ -401,30 +405,33 @@ def cmd_tail(args, cfg):
         if path:
             print(f"已保存: {path}（明天运行时自动复盘）")
     print(f"\n股票池近 5 日 {m5 * 100:+.1f}%。")
-    print(f"说明：短线精选按“尾盘回落型”优先，其次“趋势回踩”，结合收盘低位与低波动排序（已剔除前 "
-          f"{(1 - float(sp.get('max_vol_pct', 0.8))) * 100:.0f}% 高波动股，不再计入 ML 得分）；"
-          f"“明日大涨概率”仅作参考列。普通股票大涨概率大约只有 1 成，排在前面的通常是 2~3 成；"
-          "它是统计倾向，不是保证，大涨概率高的股票往往大跌概率也高。")
+    print(f"说明：短线精选严格按“尾盘回落型”得分排序（剔除空头排列与前 "
+          f"{(1 - float(sp.get('max_vol_pct', 0.8))) * 100:.0f}% 高波动股，不再混入 ML/反转），"
+          f"每天最多 {int(sp['top_n'])} 只、宁缺毋滥，建议持有 {int(sp['hold_days'])} 个交易日收盘卖；"
+          f"市场情绪冰点（温度<20）时建议观望或半仓。")
 
     ncfg = cfg["monitor"]["notify"]
     if args.no_notify:
         ncfg = {**ncfg, "macos": False, "webhook": {}}
     n = Notifier(ncfg, out_dir / "alerts.log")
     if short.empty:
-        n.send("短线五只", "今日空仓观望（模型整体看空）" if watch else "没有可用数据", "info")
+        n.send("短线精选", "今日空仓观望（模型整体看空）" if watch else "今日无满足条件的标的，空仓观望", "info")
     else:
-        body = "；".join(f"{r['名称']}({r['代码']}) 大涨概率{r.get(big_col, '')}%"
+        body = "；".join(f"{r['名称']}({r['代码']}) 得分{r.get('得分', '')}"
                         for _, r in short.iterrows())
-        n.send("短线五只（明天大涨概率排名）", body, "buy")
+        n.send(f"短线精选 Top {len(short)}", body, "buy")
 
-    tables = [(f"{tail.MODELS[m]}（参考）", results[m]) for m in others if m in results]
-    if combo is not None and not combo.empty:
+    tables = ([(f"{tail.MODELS[m]}（参考）", results[m]) for m in others if m in results]
+              if args.verbose_models else [])
+    if args.verbose_models and combo is not None and not combo.empty:
         tables.insert(0, ("综合精选（参考）", combo))
-    p = build_report(f"短线五只 {now_cn():%Y-%m-%d}", short, hist,
+    # 默认 HTML 只保留今日精选 Top N + 短线历史复盘（想看全部参考模型可加 --all-models）
+    show_extra = extra if args.verbose_models else [t for t in extra if t[0].startswith(tail.MODELS["short"])]
+    p = build_report(f"短线精选 Top {int(sp['top_n'])} · {now_cn():%Y-%m-%d}", short, hist,
                      ["ma_cross", "macd"], out_dir / f"tail_{stamp}.html", max_charts=args.charts,
-                     subtitle=f"按明天大涨（收盘≥{sp['big_move'] * 100:.0f}%）概率排名；股票池近5日{m5 * 100:+.1f}%",
+                     subtitle=f"尾盘回落型（剔除空头与高波动）· 建议持有{int(sp['hold_days'])}个交易日；股票池近5日{m5 * 100:+.1f}%",
                      cfg=cfg,
-                     extra_tables=tables + extra)
+                     extra_tables=tables + show_extra)
     _open(p, args.no_open)
     print("\n" + DISCLAIMER)
 

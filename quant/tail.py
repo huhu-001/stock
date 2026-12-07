@@ -36,11 +36,11 @@ log = logging.getLogger(__name__)
 MODELS = {"short": "短线五只", "rule": "反转规则", "pattern": "尾盘回落型", "trend": "趋势回踩",
           "ml": "ML模型", "combo": "综合精选"}
 
-# 短线五只：综合所有模型，预测"明天大涨"（次日收盘涨幅 ≥ big_move）的概率并排名。止盈止损由用户自己决定。
+# 短线精选（Top 5 精简版）：严格采用“尾盘回落型 + 剔除空头排列 + 低波动约束”，宁缺毋滥。
 SHORT_DEFAULTS = {"top_n": 5, "big_move": 0.03,
                   "take_profit": 0.015, "stop_loss": -0.03, "max_days": 3,   # 仅 exit_returns 工具函数使用
                   "market_drop_5d": -0.03,
-                  "hold_days": 2,         # 建议持有天数（回测：持有 2 天的超额最好、成本摊得最薄）
+                  "hold_days": 2,         # 建议持有交易日数（回测：持有 2 天超额最好、成本摊得最薄）
                   "max_vol_pct": 0.8,     # 剔除 20 日波动率排在池内最高的 (1-x) 股票（控制单票大跌尾部风险）
                   # 以下两个闸门默认关闭：回测显示它们没有预测力，门槛越高收益越差（见 tail --backtest 的持有天数表）
                   "min_p_up_pct": 0.0,    # 概率闸门（相对）：上涨概率需排在池内前 (1-x)；0 = 关闭，0.5 = 高于池中位数
@@ -269,19 +269,14 @@ def exit_returns(t: pd.DataFrame, tp: float, sl: float, n: int) -> np.ndarray:
 
 
 def short_rank(x: pd.DataFrame, max_vol_pct: float = 0.8) -> pd.Series:
-    """短线精选排序键：尾盘回落型优先，其次趋势回踩，结合收盘低位与低波动排序；
-    不再计入 ML 得分（224 日回测与实盘均为负贡献），并剔除 20 日波动率最高的 (1 - max_vol_pct) 股票。"""
-    g = x.groupby("date")
-    q_pos = g["pos"].rank(pct=True) if "pos" in x else pd.Series(0.5, index=x.index)
-    q_vol = g["vol20"].rank(pct=True) if "vol20" in x else pd.Series(0.5, index=x.index)
-    score = (1.2 * x["s_pat"].notna().astype(float)
-             + 1.0 * x["s_trend"].notna().astype(float)
-             + 0.3 * g["s_rule"].rank(pct=True).fillna(0)
-             + 0.3 * (1 - q_pos).fillna(0)
-             + 0.3 * (1 - q_vol).fillna(0))
+    """短线精选排序键：严格采用“尾盘回落型”得分（收盘越贴近当日最低点越靠前），
+    不再混入 ML/反转/趋势打乱排序（277 日实测 Top 3 严格单调最优）；
+    不满足回落条件或处于前 (1 - max_vol_pct) 高波动的为 NaN（宁缺毋滥）。"""
+    s = x["s_pat"].astype(float).copy()
     if max_vol_pct and max_vol_pct < 1.0 and "vol20" in x:
-        score = score.where(q_vol <= max_vol_pct)
-    return score.round(3)
+        q_vol = x.groupby("date")["vol20"].rank(pct=True)
+        s = s.where(q_vol <= max_vol_pct)
+    return s.round(1)
 
 
 PROB_FEATURES = None   # 运行时生成：k_* 量价特征 + 各模型信号
@@ -526,8 +521,7 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
         x["s_rule"] = np.nan                              # 当前市场状态下反转规则关闭，不计入
     x["s_pat"] = pattern_score(x)
     x["s_trend"] = trend_score(x)
-    raw_rank = short_rank(x, max_vol_pct=float(sp.get("max_vol_pct", 0.8)))
-    x["score"] = (raw_rank / 2.8 * 100).clip(upper=100).round(1)   # 主排序：回落优先 + 趋势回踩 + 低波动，不含 ML
+    x["score"] = short_rank(x, max_vol_pct=float(sp.get("max_vol_pct", 0.8)))   # 0~100：纯尾盘回落型得分，宁缺毋滥
     x["p_up"] = np.nan
     x["p_big"] = np.nan
     base_up = np.nan
@@ -773,7 +767,7 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
         if p.get("market_regime", True):
             not_allowed = ~t["date"].map(reg).isin(set(p.get("reversal_regimes") or []))
             t.loc[not_allowed, "s_rule"] = np.nan   # 当前市场状态下反转关闭，不计入
-        t["s_pat"] = scores["pattern"] if "pattern" in scores else np.nan
+        t["s_pat"] = pattern_score(t)            # 与实盘 _short_live 一致：在剔除空头后的池内计算分位
         t["s_trend"] = scores["trend"] if "trend" in scores else np.nan
         t["s_ml"] = scores["ml"] if "ml" in scores else np.nan
         t["s_short"] = short_rank(t, max_vol_pct=float(sp.get("max_vol_pct", 0.8)))
