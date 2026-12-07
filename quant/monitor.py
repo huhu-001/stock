@@ -29,7 +29,16 @@ def merge_live_bar(hist: pd.DataFrame, quote: pd.Series, today: pd.Timestamp) ->
            "turnover": quote.get("turnover")}
     bar = {k: float(v) for k, v in bar.items() if k in hist.columns and pd.notna(v)}
     df = hist.copy()
-    if df.index[-1].normalize() == today:
+    same_day = df.index[-1].normalize() == today
+    if ("turnover" not in bar and "turnover" in df.columns and bar.get("volume", 0) > 0
+            and not (same_day and pd.notna(df.at[df.index[-1], "turnover"]))):
+        # 新浪等实时快照不含换手率：用最近有效历史日的 turnover/volume 比例推算（相邻交易日流通股本几乎不变）
+        prev = df[df.index.normalize() < today]
+        valid = prev[(prev["volume"] > 0) & prev["turnover"].notna() & (prev["turnover"] > 0)]
+        if not valid.empty:
+            ref = valid.iloc[-1]
+            bar["turnover"] = round(bar["volume"] * float(ref["turnover"]) / float(ref["volume"]), 4)
+    if same_day:
         for k, v in bar.items():
             df.at[df.index[-1], k] = v
     else:

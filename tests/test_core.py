@@ -465,3 +465,40 @@ def test_plan_levels_and_table():
     r = t.iloc[0]
     assert r["板块"] == "纺织"
     assert "大涨概率27%" in r["核心逻辑"] and "主力净流入" in r["核心逻辑"] and "板块今日走强" in r["核心逻辑"]
+
+
+def test_merge_live_bar_estimates_missing_turnover():
+    from quant.monitor import merge_live_bar
+    df = make_df([10.0, 10.2, 10.5])
+    df["volume"] = [1000.0, 2000.0, 2000.0]
+    df["turnover"] = [1.0, 2.0, 2.0]
+    today = df.index[-1] + pd.Timedelta(days=1)
+    # 模拟新浪快照（无 turnover 列）：volume 翻倍 → turnover 应推算为 4.0
+    quote = pd.Series({"open": 10.5, "high": 10.8, "low": 10.4, "price": 10.6,
+                       "volume": 4000.0, "amount": 4.24e6, "pct_chg": 0.95})
+    merged = merge_live_bar(df, quote, today)
+    assert merged.index[-1] == today
+    assert merged.at[today, "turnover"] == pytest.approx(4.0)
+    # 若快照本身带 turnover，则以快照为准
+    quote_with_turn = pd.concat([quote, pd.Series({"turnover": 3.5})])
+    assert merge_live_bar(df, quote_with_turn, today).at[today, "turnover"] == pytest.approx(3.5)
+
+
+def test_short_rank_drops_high_vol_and_ignores_ml():
+    d = pd.Timestamp("2026-12-04")
+    x = pd.DataFrame({
+        "date": [d] * 5,
+        "s_pat": [80.0, 70.0, np.nan, np.nan, 90.0],
+        "s_trend": [np.nan, 60.0, 80.0, np.nan, np.nan],
+        "s_rule": [np.nan] * 5,
+        "s_ml": [10.0, 90.0, 50.0, 100.0, 99.0],
+        "pos": [0.2, 0.3, 0.2, 0.5, 0.1],
+        "vol20": [0.01, 0.02, 0.025, 0.03, 0.09],   # 最后一只波动率最高（前 20%）应被剔除
+    })
+    s1 = tail.short_rank(x, max_vol_pct=0.8)
+    assert pd.isna(s1.iloc[4])          # 高波动剔除，即便命中回落也不入选
+    assert s1.iloc[1] > s1.iloc[0] > s1.iloc[2] > s1.iloc[3]  # 回落+趋势 > 回落 > 趋势 > 无命中
+    # 改 s_ml 不应影响 short_rank
+    x2 = x.assign(s_ml=[99.0, 1.0, 1.0, 1.0, 1.0])
+    assert s1.equals(tail.short_rank(x2, max_vol_pct=0.8))
+

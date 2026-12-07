@@ -41,6 +41,7 @@ SHORT_DEFAULTS = {"top_n": 5, "big_move": 0.03,
                   "take_profit": 0.015, "stop_loss": -0.03, "max_days": 3,   # 仅 exit_returns 工具函数使用
                   "market_drop_5d": -0.03,
                   "hold_days": 2,         # 建议持有天数（回测：持有 2 天的超额最好、成本摊得最薄）
+                  "max_vol_pct": 0.8,     # 剔除 20 日波动率排在池内最高的 (1-x) 股票（控制单票大跌尾部风险）
                   # 以下两个闸门默认关闭：回测显示它们没有预测力，门槛越高收益越差（见 tail --backtest 的持有天数表）
                   "min_p_up_pct": 0.0,    # 概率闸门（相对）：上涨概率需排在池内前 (1-x)；0 = 关闭，0.5 = 高于池中位数
                   "min_pool_edge": None}  # 择时闸门（相对）：全池平均上涨概率 − 训练窗口基准上涨率 < 此值 → 空仓观望；None = 关闭
@@ -267,12 +268,20 @@ def exit_returns(t: pd.DataFrame, tp: float, sl: float, n: int) -> np.ndarray:
     return r
 
 
-def short_rank(x: pd.DataFrame) -> pd.Series:
-    """多模型综合排序键：尾盘回落型条件优先（短线回测中最好），其次按四个模型的综合票数。"""
+def short_rank(x: pd.DataFrame, max_vol_pct: float = 0.8) -> pd.Series:
+    """短线精选排序键：尾盘回落型优先，其次趋势回踩，结合收盘低位与低波动排序；
+    不再计入 ML 得分（224 日回测与实盘均为负贡献），并剔除 20 日波动率最高的 (1 - max_vol_pct) 股票。"""
     g = x.groupby("date")
-    vote = (0.3 * g["s_rule"].rank(pct=True).fillna(0) + 0.3 * g["s_ml"].rank(pct=True).fillna(0)
-            + 0.2 * x["s_pat"].notna() + 0.2 * x["s_trend"].notna())
-    return (x["s_pat"].notna().astype(float) + vote).round(3)
+    q_pos = g["pos"].rank(pct=True) if "pos" in x else pd.Series(0.5, index=x.index)
+    q_vol = g["vol20"].rank(pct=True) if "vol20" in x else pd.Series(0.5, index=x.index)
+    score = (1.2 * x["s_pat"].notna().astype(float)
+             + 1.0 * x["s_trend"].notna().astype(float)
+             + 0.3 * g["s_rule"].rank(pct=True).fillna(0)
+             + 0.3 * (1 - q_pos).fillna(0)
+             + 0.3 * (1 - q_vol).fillna(0))
+    if max_vol_pct and max_vol_pct < 1.0 and "vol20" in x:
+        score = score.where(q_vol <= max_vol_pct)
+    return score.round(3)
 
 
 PROB_FEATURES = None   # 运行时生成：k_* 量价特征 + 各模型信号
@@ -517,13 +526,8 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
         x["s_rule"] = np.nan                              # 当前市场状态下反转规则关闭，不计入
     x["s_pat"] = pattern_score(x)
     x["s_trend"] = trend_score(x)
-    x["s_ml"] = np.nan
-    if with_ml:
-        try:
-            x["s_ml"] = ml_score_today(panel, asof, p).set_index("code")["score"].reindex(x["code"]).values
-        except Exception:  # noqa: BLE001
-            pass
-    x["score"] = (short_rank(x) * 50).round(1)     # 主排序：尾盘回落型优先（多模型投票），大涨概率仅作参考
+    raw_rank = short_rank(x, max_vol_pct=float(sp.get("max_vol_pct", 0.8)))
+    x["score"] = (raw_rank / 2.8 * 100).clip(upper=100).round(1)   # 主排序：回落优先 + 趋势回踩 + 低波动，不含 ML
     x["p_up"] = np.nan
     x["p_big"] = np.nan
     base_up = np.nan
@@ -541,7 +545,7 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
     pool_edge = pool_p_up - base_up if have_p else np.nan          # 相对训练窗口基准的偏离
     if with_ml:
         x["p_up_pct"] = x["p_up"].rank(pct=True)   # 在全池内的百分位（非仅候选内）
-    top = x.sort_values("score", ascending=False).head(int(sp["top_n"]) * 3)   # 多取一些，留给风险过滤
+    top = x.dropna(subset=["score"]).sort_values("score", ascending=False).head(int(sp["top_n"]) * 3)   # 多取一些，留给风险过滤
     edge_min = sp.get("min_pool_edge")
     watch = edge_min is not None and pd.notna(pool_edge) and pool_edge < float(edge_min)
     if with_ml and pd.notna(pool_edge):
@@ -555,9 +559,9 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
         src = []
         for _, r in top.iterrows():
             s = [lab for col, lab in (("s_pat", "回落"), ("s_trend", "趋势")) if pd.notna(r[col])]
-            s += [lab for col, lab in (("s_rule", "反转"), ("s_ml", "ML"))
-                  if pd.notna(r[col]) and r[col] >= x[col].quantile(0.8)]
-            src.append("+".join(s))
+            if pd.notna(r["s_rule"]) and r["s_rule"] >= x["s_rule"].quantile(0.8):
+                s.append("反转")
+            src.append("+".join(s) or "低波低位")
         res["入选依据"] = src
         res.insert(5, f"明日大涨≥{sp['big_move'] * 100:.0f}%概率%", (top["p_big"].values * 100).round(1))
         res.insert(6, "明日上涨概率%", (top["p_up"].values * 100).round(1))
@@ -772,7 +776,7 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
         t["s_pat"] = scores["pattern"] if "pattern" in scores else np.nan
         t["s_trend"] = scores["trend"] if "trend" in scores else np.nan
         t["s_ml"] = scores["ml"] if "ml" in scores else np.nan
-        t["s_short"] = short_rank(t)
+        t["s_short"] = short_rank(t, max_vol_pct=float(sp.get("max_vol_pct", 0.8)))
         t["p_up"] = np.nan          # 上涨概率：P(次日收盘 > 0)
         t["p_big"] = np.nan         # 大涨概率：P(次日收盘 ≥ big_move)
         if "ml" in models:
