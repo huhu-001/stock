@@ -356,17 +356,25 @@ def cmd_tail(args, cfg):
             extra_cols = full.set_index("代码")[[c for c in ("趋势", "尾盘形态", "大单主动买占比")
                                                  if c in full.columns]]
             short = short.join(extra_cols, on="代码")
-        short = short.head(int(sp["top_n"])).reset_index(drop=True)
-        short["排名"] = range(1, len(short) + 1)
+        short = tail.select_quota(short, sp)
     ok = bool(short_info and short_info["ok"])
     m5 = short_info["market_5d"] if short_info else float("nan")
     watch = bool(short_info and short_info.get("watch"))
     pool_p_up = short_info.get("pool_p_up", float("nan")) if short_info else float("nan")
     base_up = short_info.get("base_up", float("nan")) if short_info else float("nan")
     pool_edge = short_info.get("pool_edge", float("nan")) if short_info else float("nan")
+    temp_score = None if market is None else market.get("score")
+    heat = tail.sentiment_watch_reason(sp, temp_score)
+    if heat == "overheat":
+        short = short.iloc[0:0] if short is not None else pd.DataFrame()
+        watch = True
     big_col = f"明日大涨≥{sp['big_move'] * 100:.0f}%概率%"
     if short.empty:
-        if watch:
+        if heat == "overheat":
+            print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 今日空仓观望：市场情绪过热"
+                  f"（温度 {temp_score}/100 ≥ {float(sp['max_temp']):.0f}），"
+                  f"过热次日高位票容易打止损，不推荐开新仓。\n")
+        elif watch:
             print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 今日空仓观望：全池平均上涨概率 {pool_p_up * 100:.1f}%，"
                   f"比近期基准（{base_up * 100:.1f}%）{pool_edge * 100:+.1f} 个百分点，"
                   f"低于要求的 {sp['min_pool_edge'] * 100:+.1f}，模型整体偏空，不推荐。\n")
@@ -379,7 +387,9 @@ def cmd_tail(args, cfg):
                          f"{sp['min_pool_edge'] * 100:+.1f}）")
         if float(sp.get("min_p_up_pct") or 0) > 0:
             gates.append(f"个股上涨概率排在池内前 {(1 - sp['min_p_up_pct']) * 100:.0f}%")
-        print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 Top {len(short)}（纯尾盘回落型 + 剔除空头与高波动；"
+        n_pat, n_trd = int(sp.get("n_pattern", 3)), int(sp.get("n_trend", 2))
+        print(f"\n🎯 {now_cn():%Y-%m-%d %H:%M} 短线精选 Top {len(short)}"
+              f"（{n_pat} 尾盘回落 + {n_trd} 趋势回踩，剔除空头与高波动；"
               f"建议持有 {int(sp['hold_days'])} 个交易日再卖）"
               + ("；闸门：" + "，".join(gates) if gates else "") + "\n")
         from quant import plan
@@ -404,18 +414,25 @@ def cmd_tail(args, cfg):
         path = tail.save_picks(short, out_dir, model="short")
         if path:
             print(f"已保存: {path}（明天运行时自动复盘）")
+    n_pat, n_trd = int(sp.get("n_pattern", 3)), int(sp.get("n_trend", 2))
     print(f"\n股票池近 5 日 {m5 * 100:+.1f}%。")
-    print(f"说明：短线精选严格按“尾盘回落型”得分排序（剔除空头排列与前 "
-          f"{(1 - float(sp.get('max_vol_pct', 0.8))) * 100:.0f}% 高波动股，不再混入 ML/反转），"
-          f"每天最多 {int(sp['top_n'])} 只、宁缺毋滥，建议持有 {int(sp['hold_days'])} 个交易日收盘卖；"
-          f"市场情绪冰点（温度<20）时建议观望或半仓。")
+    print(f"说明：短线精选按固定配额选取 {n_pat} 只尾盘回落型 + {n_trd} 只趋势回踩"
+          f"（剔除空头排列、前 {(1 - float(sp.get('max_vol_pct', 0.8))) * 100:.0f}% 高波动、RSI6>{sp.get('max_rsi6', 70)} 超买，不含 ML/反转，不足时另一侧顺延补齐），"
+          f"每天最多 {int(sp['top_n'])} 只，建议持有 {int(sp['hold_days'])} 个交易日收盘卖；"
+          f"情绪过热（温度≥{float(sp.get('max_temp') or 75):.0f}）空仓，冰点（温度<25）建议观望。")
 
     ncfg = cfg["monitor"]["notify"]
     if args.no_notify:
         ncfg = {**ncfg, "macos": False, "webhook": {}}
     n = Notifier(ncfg, out_dir / "alerts.log")
     if short.empty:
-        n.send("短线精选", "今日空仓观望（模型整体看空）" if watch else "今日无满足条件的标的，空仓观望", "info")
+        if heat == "overheat":
+            msg = "今日空仓观望（市场情绪过热）"
+        elif watch:
+            msg = "今日空仓观望（模型整体看空）"
+        else:
+            msg = "今日无满足条件的标的，空仓观望"
+        n.send("短线精选", msg, "info")
     else:
         body = "；".join(f"{r['名称']}({r['代码']}) 得分{r.get('得分', '')}"
                         for _, r in short.iterrows())
@@ -429,7 +446,7 @@ def cmd_tail(args, cfg):
     show_extra = extra if args.verbose_models else [t for t in extra if t[0].startswith(tail.MODELS["short"])]
     p = build_report(f"短线精选 Top {int(sp['top_n'])} · {now_cn():%Y-%m-%d}", short, hist,
                      ["ma_cross", "macd"], out_dir / f"tail_{stamp}.html", max_charts=args.charts,
-                     subtitle=f"尾盘回落型（剔除空头与高波动）· 建议持有{int(sp['hold_days'])}个交易日；股票池近5日{m5 * 100:+.1f}%",
+                     subtitle=f"{n_pat}尾盘回落 + {n_trd}趋势回踩（剔除空头/高波动/RSI超买，过热空仓）· 建议持有{int(sp['hold_days'])}个交易日；股票池近5日{m5 * 100:+.1f}%",
                      cfg=cfg,
                      extra_tables=tables + show_extra)
     _open(p, args.no_open)

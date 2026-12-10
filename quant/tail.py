@@ -36,12 +36,15 @@ log = logging.getLogger(__name__)
 MODELS = {"short": "短线五只", "rule": "反转规则", "pattern": "尾盘回落型", "trend": "趋势回踩",
           "ml": "ML模型", "combo": "综合精选"}
 
-# 短线精选（Top 5 精简版）：严格采用“尾盘回落型 + 剔除空头排列 + 低波动约束”，宁缺毋滥。
-SHORT_DEFAULTS = {"top_n": 5, "big_move": 0.03,
+# 短线精选（Top 5 综合配额版）：3 只尾盘回落型（震荡反弹）+ 2 只趋势回踩（上涨顺势），
+# 剔除空头排列与高波动、不含 ML/反转，不足时由另一侧顺延补齐。
+SHORT_DEFAULTS = {"top_n": 5, "n_pattern": 3, "n_trend": 2, "big_move": 0.03,
                   "take_profit": 0.015, "stop_loss": -0.03, "max_days": 3,   # 仅 exit_returns 工具函数使用
                   "market_drop_5d": -0.03,
                   "hold_days": 2,         # 建议持有交易日数（回测：持有 2 天超额最好、成本摊得最薄）
                   "max_vol_pct": 0.8,     # 剔除 20 日波动率排在池内最高的 (1-x) 股票（控制单票大跌尾部风险）
+                  "max_rsi6": 70,         # 剔除 RSI6 超买（>70）。12/08~12/09 实盘超买票次日更容易打止损
+                  "max_temp": 75,         # 市场情绪温度 ≥ 此值（过热）→ 空仓。12/08 温度 80.4 次日 3/5 打止损
                   # 以下两个闸门默认关闭：回测显示它们没有预测力，门槛越高收益越差（见 tail --backtest 的持有天数表）
                   "min_p_up_pct": 0.0,    # 概率闸门（相对）：上涨概率需排在池内前 (1-x)；0 = 关闭，0.5 = 高于池中位数
                   "min_pool_edge": None}  # 择时闸门（相对）：全池平均上涨概率 − 训练窗口基准上涨率 < 此值 → 空仓观望；None = 关闭
@@ -51,20 +54,34 @@ RISK_NAME = r"ST|退"          # ST、*ST、退市整理股一律剔除
 # 条件均为当天股票池内的横截面分位（0=最低, 1=最高）
 PATTERN = {
     "pos_max": 0.4,            # 收盘在当日高低区间的位置：池内最低的 40%
+    "pos_min": 0.08,           # 绝对位置下限：贴死最低点（尾盘砸盘）不选。12/08~12/09 第一名都是收在最低附近、次日更弱
+    "pos_target": 0.22,        # 回落适中最好（约当日振幅下 1/5），不再是越接近最低分越高
     "r1_range": (0.2, 0.6),    # 当日涨幅：池内 20%~60% 分位（小跌或平盘，约 -1.8% ~ +0.3%）
     "turn_max": 0.6,           # 换手率：不在最高的 40%
     "vol20_max": 0.8,          # 20日波动率：不在最高的 20%
 }
 
 
+def pullback_score(pos: pd.Series, target: float | None = None,
+                   lo: float | None = None, hi: float | None = None) -> pd.Series:
+    """回落适中得分（0~100）：pos 靠近 target 最高，贴死最低点或回落到中位都降分。"""
+    target = PATTERN["pos_target"] if target is None else target
+    lo = PATTERN["pos_min"] if lo is None else lo
+    hi = PATTERN["pos_max"] if hi is None else hi
+    width = max(target - lo, hi - target) or 1.0
+    return ((1 - (pos.astype(float) - target).abs() / width) * 100).clip(0, 100).round(1)
+
+
 def pattern_score(x: pd.DataFrame) -> pd.Series:
-    """满足尾盘回落型条件的行给出得分（收盘位置越低越高，0~100），不满足的为 NaN。"""
+    """满足尾盘回落型条件的行给出得分（回落适中最高，贴死最低点为 NaN）。"""
     g = x.groupby("date")
     q = {f: g[f].rank(pct=True) for f in ("pos", "r1", "turn", "vol20")}
     lo, hi = PATTERN["r1_range"]
-    ok = ((q["pos"] <= PATTERN["pos_max"]) & (q["r1"] > lo) & (q["r1"] <= hi)
+    ok = ((q["pos"] <= PATTERN["pos_max"])
+          & (x["pos"] >= PATTERN["pos_min"]) & (x["pos"] <= PATTERN["pos_max"])
+          & (q["r1"] > lo) & (q["r1"] <= hi)
           & (q["turn"] <= PATTERN["turn_max"]) & (q["vol20"] <= PATTERN["vol20_max"]))
-    return ((1 - q["pos"]) * 100).round(1).where(ok)
+    return pullback_score(x["pos"]).where(ok)
 
 DEFAULTS = {
     "universe": "zz500",       # 选股池：zz500 / hs300 / zz1000 / all / watchlist ...
@@ -239,11 +256,12 @@ def ml_score_today(panel: pd.DataFrame, today, p: dict) -> pd.DataFrame:
 
 
 def trend_score(x: pd.DataFrame) -> pd.Series:
-    """趋势回踩：均线多头、站上 60 日线，今天小幅回落（-3%~+0.5%）且收在当日低位（区间下 40%）。
-    收盘位置越低得分越高（0~100），不满足条件为 NaN。
+    """趋势回踩：均线多头、站上 60 日线，今天小幅回落（-3%~+0.5%）且收在当日偏低位置。
+    回落适中得分最高（贴死最低点不选）。
     在中证500 数据（2025-12~2026-10）上前后两段次日收益都高于股票池：+0.42% vs +0.21%，-0.06% vs -0.20%。"""
-    ok = x["trend_up"].fillna(False).astype(bool) & x["r1"].between(-0.03, 0.005) & (x["pos"] < 0.4)
-    return ((1 - x["pos"]) * 100).round(1).where(ok)
+    ok = (x["trend_up"].fillna(False).astype(bool) & x["r1"].between(-0.03, 0.005)
+          & x["pos"].between(PATTERN["pos_min"], PATTERN["pos_max"]))
+    return pullback_score(x["pos"]).where(ok)
 
 
 def exit_returns(t: pd.DataFrame, tp: float, sl: float, n: int) -> np.ndarray:
@@ -268,15 +286,72 @@ def exit_returns(t: pd.DataFrame, tp: float, sl: float, n: int) -> np.ndarray:
     return r
 
 
-def short_rank(x: pd.DataFrame, max_vol_pct: float = 0.8) -> pd.Series:
-    """短线精选排序键：严格采用“尾盘回落型”得分（收盘越贴近当日最低点越靠前），
-    不再混入 ML/反转/趋势打乱排序（277 日实测 Top 3 严格单调最优）；
-    不满足回落条件或处于前 (1 - max_vol_pct) 高波动的为 NaN（宁缺毋滥）。"""
-    s = x["s_pat"].astype(float).copy()
+def short_rank(x: pd.DataFrame, max_vol_pct: float = 0.8, max_rsi6: float | None = 70) -> pd.Series:
+    """短线精选候选得分（0~100）：仅保留满足“尾盘回落型”或“趋势回踩”的标的（优先取回落分，否则取趋势分），
+    不再混入 ML/反转得分；剔除高波动，以及 RSI6 超买（默认 >70）。"""
+    s = x["s_pat"].astype(float).combine_first(x["s_trend"].astype(float))
     if max_vol_pct and max_vol_pct < 1.0 and "vol20" in x:
         q_vol = x.groupby("date")["vol20"].rank(pct=True)
         s = s.where(q_vol <= max_vol_pct)
+    if max_rsi6 is not None and "rsi6" in x:
+        s = s.where(x["rsi6"] <= float(max_rsi6))
     return s.round(1)
+
+
+def sentiment_watch_reason(sp: dict, temp_score) -> str | None:
+    """市场情绪过热时返回 'overheat'（应由实盘空仓），否则 None。"""
+    mx = sp.get("max_temp")
+    if mx is None or temp_score is None or (isinstance(temp_score, float) and np.isnan(temp_score)):
+        return None
+    try:
+        if float(temp_score) >= float(mx):
+            return "overheat"
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def select_quota(df: pd.DataFrame, sp: dict) -> pd.DataFrame:
+    """按固定配额从候选表中选出最终短线精选：n_pattern 只尾盘回落型 + n_trend 只趋势回踩，
+    任一侧不足时由另一侧顺延补齐（总数不超过 top_n），最后按得分降序排列。"""
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
+    n_pat = int(sp.get("n_pattern", 3))
+    n_trd = int(sp.get("n_trend", 2))
+    top_n = int(sp.get("top_n", n_pat + n_trd))
+    src = df["入选依据"].fillna("") if "入选依据" in df.columns else pd.Series("", index=df.index)
+    by_score = df.sort_values("得分", ascending=False)
+    pat = by_score[src.reindex(by_score.index).str.contains("回落")].head(n_pat)
+    rem = by_score[~by_score["代码"].isin(pat["代码"])]
+    trd = rem[src.reindex(rem.index).str.contains("趋势")].head(n_trd)
+    picked = pd.concat([pat, trd])
+    if len(picked) < top_n:
+        rest = by_score[~by_score["代码"].isin(picked["代码"])]
+        picked = pd.concat([picked, rest.head(top_n - len(picked))])
+    picked = picked.head(top_n).sort_values("得分", ascending=False).reset_index(drop=True)
+    picked["排名"] = range(1, len(picked) + 1)
+    return picked
+
+
+def _pick_quota_panel(df: pd.DataFrame, sp: dict) -> pd.DataFrame:
+    """回测用按日固定配额选股（与实盘 select_quota 口径一致）：每天 n_pattern 只回落 + n_trend 只趋势。"""
+    n_pat = int(sp.get("n_pattern", 3))
+    n_trd = int(sp.get("n_trend", 2))
+    top_n = int(sp.get("top_n", n_pat + n_trd))
+    valid = df.dropna(subset=["s_short"])
+    if valid.empty:
+        return valid
+    parts = []
+    for _, gd in valid.groupby("date"):
+        a = gd.dropna(subset=["s_pat"]).sort_values("s_pat", ascending=False).head(n_pat)
+        rem = gd[~gd["code"].isin(a["code"])]
+        b = rem.dropna(subset=["s_trend"]).sort_values("s_trend", ascending=False).head(n_trd)
+        c = pd.concat([a, b])
+        if len(c) < top_n:
+            rest = gd[~gd["code"].isin(c["code"])].sort_values("s_short", ascending=False)
+            c = pd.concat([c, rest.head(top_n - len(c))])
+        parts.append(c.head(top_n))
+    return pd.concat(parts) if parts else valid.iloc[0:0]
 
 
 PROB_FEATURES = None   # 运行时生成：k_* 量价特征 + 各模型信号
@@ -521,7 +596,8 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
         x["s_rule"] = np.nan                              # 当前市场状态下反转规则关闭，不计入
     x["s_pat"] = pattern_score(x)
     x["s_trend"] = trend_score(x)
-    x["score"] = short_rank(x, max_vol_pct=float(sp.get("max_vol_pct", 0.8)))   # 0~100：纯尾盘回落型得分，宁缺毋滥
+    x["score"] = short_rank(x, max_vol_pct=float(sp.get("max_vol_pct", 0.8)),
+                            max_rsi6=sp.get("max_rsi6", 70))
     x["p_up"] = np.nan
     x["p_big"] = np.nan
     base_up = np.nan
@@ -539,7 +615,11 @@ def _short_live(panel, last, asof, p, names, with_ml: bool, regime: str = "flat"
     pool_edge = pool_p_up - base_up if have_p else np.nan          # 相对训练窗口基准的偏离
     if with_ml:
         x["p_up_pct"] = x["p_up"].rank(pct=True)   # 在全池内的百分位（非仅候选内）
-    top = x.dropna(subset=["score"]).sort_values("score", ascending=False).head(int(sp["top_n"]) * 3)   # 多取一些，留给风险过滤
+    valid = x.dropna(subset=["score"])
+    # 两侧各留 3 倍候选给风险过滤，防止剔除后配额不足
+    pat_buf = valid[valid["s_pat"].notna()].sort_values("s_pat", ascending=False).head(int(sp.get("n_pattern", 3)) * 3)
+    trd_buf = valid[valid["s_trend"].notna()].sort_values("s_trend", ascending=False).head(int(sp.get("n_trend", 2)) * 3)
+    top = pd.concat([pat_buf, trd_buf]).drop_duplicates(subset=["code"]).sort_values("score", ascending=False)
     edge_min = sp.get("min_pool_edge")
     watch = edge_min is not None and pd.notna(pool_edge) and pool_edge < float(edge_min)
     if with_ml and pd.notna(pool_edge):
@@ -616,8 +696,10 @@ def _hold_table(t: pd.DataFrame, sp: dict, cost: float, hold_days=(1, 2, 3)) -> 
             tt = tt[tt["p_up_pct"] >= pct_min]
         if need_pat:
             tt = tt[tt["s_pat"].notna()]
-        pk = tt.dropna(subset=["s_short"]).sort_values(["date", "s_short"], ascending=[True, False]) \
-            .groupby("date").head(int(sp["top_n"]))
+            pk = tt.dropna(subset=["s_pat"]).sort_values(["date", "s_pat"], ascending=[True, False]) \
+                .groupby("date").head(int(sp["top_n"]))
+        else:
+            pk = _pick_quota_panel(tt, sp)
         if pk.empty:
             continue
         for k in hold_days:
@@ -770,7 +852,8 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
         t["s_pat"] = pattern_score(t)            # 与实盘 _short_live 一致：在剔除空头后的池内计算分位
         t["s_trend"] = scores["trend"] if "trend" in scores else np.nan
         t["s_ml"] = scores["ml"] if "ml" in scores else np.nan
-        t["s_short"] = short_rank(t, max_vol_pct=float(sp.get("max_vol_pct", 0.8)))
+        t["s_short"] = short_rank(t, max_vol_pct=float(sp.get("max_vol_pct", 0.8)),
+                                  max_rsi6=sp.get("max_rsi6", 70))
         t["p_up"] = np.nan          # 上涨概率：P(次日收盘 > 0)
         t["p_big"] = np.nan         # 大涨概率：P(次日收盘 ≥ big_move)
         if "ml" in models:
@@ -814,15 +897,17 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
         mk = market_5d(pool)
         t["m5"] = t["date"].map(mk)
         rows = {}
-        for col, lab in (("s_short", "短线五只（尾盘回落优先）"), ("s_prob", "大涨概率模型（参考）"),
+        for col, lab in (("s_short", f"短线精选（{int(sp.get('n_pattern', 3))}回落+{int(sp.get('n_trend', 2))}趋势）"),
+                         ("s_prob", "大涨概率模型（参考）"),
                          ("s_pat", "尾盘回落型"), ("s_rule", "反转规则"),
                          ("s_trend", "趋势回踩"), ("s_ml", "ML模型")):
             if col not in t or t[col].isna().all():
                 continue
             for gate in (False, True):
                 tt = t[t["m5"] <= sp["market_drop_5d"]] if gate else t
-                pk = tt.dropna(subset=[col]).sort_values(["date", col], ascending=[True, False]) \
-                    .groupby("date").head(int(sp["top_n"]))
+                pk = (_pick_quota_panel(tt, sp) if col == "s_short"
+                      else tt.dropna(subset=[col]).sort_values(["date", col], ascending=[True, False])
+                      .groupby("date").head(int(sp["top_n"])))
                 if pk.empty:
                     continue
                 rows[lab + ("·大盘急跌后" if gate else "")] = _next_day_stats(pk, sp["big_move"], pct)
@@ -836,9 +921,7 @@ def backtest(provider: BaseProvider, cfg: dict, universe: str | None = None, day
                 if pool_gate:
                     tt = tt[tt["pool_edge"] >= ref_edge]   # 相对择时：高于近期基准才出手
                 tt = tt[tt["p_up_pct"] >= ref_pct]
-                pk = tt.dropna(subset=["s_short"]).sort_values(["date", "s_short"],
-                                                               ascending=[True, False]) \
-                    .groupby("date").head(int(sp["top_n"]))
+                pk = _pick_quota_panel(tt, sp)
                 if not pk.empty:
                     rows[gate_name] = _next_day_stats(pk, sp["big_move"], pct)
         rows["股票池随机买"] = _next_day_stats(t, sp["big_move"], pct)

@@ -347,6 +347,7 @@ def test_pattern_conditions():
     q = x.rank(pct=True, numeric_only=True)
     assert len(ok) > 0
     assert (q.loc[ok.index, "pos"] <= 0.4).all()
+    assert (ok["pos"] >= tail.PATTERN["pos_min"]).all()
     assert ((q.loc[ok.index, "r1"] > 0.2) & (q.loc[ok.index, "r1"] <= 0.6)).all()
     assert s.dropna().between(0, 100).all()
 
@@ -377,11 +378,19 @@ def test_resolve_universe_applies_code_filter(cfg):
 
 
 def test_trend_score_requires_uptrend():
-    x = pd.DataFrame({"date": pd.Timestamp("2026-10-21"), "trend_up": [True, False, True, True],
-                      "r1": [-0.01, -0.01, 0.03, -0.01], "pos": [0.2, 0.2, 0.2, 0.7]})
+    x = pd.DataFrame({"date": pd.Timestamp("2026-10-21"), "trend_up": [True, False, True, True, True],
+                      "r1": [-0.01, -0.01, 0.03, -0.01, -0.01],
+                      "pos": [0.22, 0.22, 0.22, 0.7, 0.02]})
     s = tail.trend_score(x)
-    assert s.notna().tolist() == [True, False, False, False]
-    assert s.iloc[0] == 80.0
+    assert s.notna().tolist() == [True, False, False, False, False]   # 贴死最低点 pos=0.02 不选
+    assert s.iloc[0] == pytest.approx(100.0)   # 回落适中（pos≈0.22）满分
+
+
+def test_pullback_score_prefers_moderate_close():
+    pos = pd.Series([0.02, 0.22, 0.10, 0.38])
+    s = tail.pullback_score(pos)
+    assert s.iloc[1] == pytest.approx(100.0)
+    assert s.iloc[1] > s.iloc[2] > s.iloc[0]   # 适中 > 偏低 > 贴死最低
 
 
 def test_low_price_excluded_from_tradable():
@@ -422,7 +431,7 @@ def test_short_live_and_backtest(cfg):
     assert "market_5d" in info and isinstance(info["ok"], bool)
     summary, trades, curve = tail.backtest(MockProvider(), cfg, "hs300", days=120)
     st = summary.attrs["short"]
-    assert "短线五只（尾盘回落优先）" in st.index and "股票池随机买" in st.index
+    assert "短线精选（3回落+2趋势）" in st.index and "股票池随机买" in st.index
     assert summary.attrs["calib"] is not None
     assert s["明日上涨概率%"].between(0, 100).all()
     hold = summary.attrs["hold"]
@@ -489,17 +498,58 @@ def test_short_rank_drops_high_vol_and_ignores_ml():
     x = pd.DataFrame({
         "date": [d] * 5,
         "s_pat": [80.0, 70.0, np.nan, np.nan, 90.0],
-        "s_trend": [np.nan, 60.0, 80.0, np.nan, np.nan],
+        "s_trend": [np.nan, 60.0, 82.0, np.nan, np.nan],
         "s_rule": [np.nan] * 5,
         "s_ml": [10.0, 90.0, 50.0, 100.0, 99.0],
         "pos": [0.2, 0.3, 0.2, 0.5, 0.1],
         "vol20": [0.01, 0.02, 0.025, 0.03, 0.09],   # 最后一只波动率最高（前 20%）应被剔除
+        "rsi6": [50.0, 80.0, 40.0, 45.0, 55.0],     # 第 2 只 RSI 超买应被剔除
     })
-    s1 = tail.short_rank(x, max_vol_pct=0.8)
+    s1 = tail.short_rank(x, max_vol_pct=0.8, max_rsi6=70)
     assert pd.isna(s1.iloc[4])          # 高波动剔除，即便命中回落也不入选
-    assert pd.isna(s1.iloc[2]) and pd.isna(s1.iloc[3])   # 未命中尾盘回落型不入选（宁缺毋滥）
-    assert s1.iloc[0] == pytest.approx(80.0) and s1.iloc[1] == pytest.approx(70.0)  # 严格按 s_pat 降序
+    assert pd.isna(s1.iloc[1])          # RSI6 超买不入选
+    assert pd.isna(s1.iloc[3])          # 回落和趋势都未命中 → 不入选
+    assert s1.iloc[0] == pytest.approx(80.0)
+    assert s1.iloc[2] == pytest.approx(82.0)   # 命中趋势回踩也保留（用于 3+2 配额）
     # 改 s_ml 不应影响 short_rank
     x2 = x.assign(s_ml=[99.0, 1.0, 1.0, 1.0, 1.0])
-    assert s1.equals(tail.short_rank(x2, max_vol_pct=0.8))
+    assert s1.equals(tail.short_rank(x2, max_vol_pct=0.8, max_rsi6=70))
+
+
+def test_sentiment_watch_reason_overheat():
+    sp = {"max_temp": 75}
+    assert tail.sentiment_watch_reason(sp, 80.4) == "overheat"
+    assert tail.sentiment_watch_reason(sp, 67.0) is None
+    assert tail.sentiment_watch_reason({"max_temp": None}, 90) is None
+    assert tail.sentiment_watch_reason(sp, None) is None
+
+
+def test_select_quota_3_pattern_2_trend_and_fallback():
+    sp = {"top_n": 5, "n_pattern": 3, "n_trend": 2}
+    # 4 只回落 + 3 只趋势：严格取前 3 回落 + 前 2 趋势，按得分降序
+    df = pd.DataFrame({
+        "代码": ["P1", "P2", "P3", "P4", "T1", "T2", "T3"],
+        "得分": [80.0, 79.0, 75.0, 74.0, 84.0, 82.0, 70.0],
+        "入选依据": ["回落", "回落", "回落", "回落", "趋势", "趋势", "趋势"],
+    })
+    out = tail.select_quota(df, sp)
+    assert list(out["代码"]) == ["T1", "T2", "P1", "P2", "P3"]
+    assert list(out["排名"]) == [1, 2, 3, 4, 5]
+    assert out["得分"].is_monotonic_decreasing
+    # 趋势只有 1 只时，由第 4 只回落顺延补齐至 5 只
+    df_short = df[df["代码"].isin(["P1", "P2", "P3", "P4", "T1"])]
+    out2 = tail.select_quota(df_short, sp)
+    assert set(out2["代码"]) == {"P1", "P2", "P3", "P4", "T1"}
+    assert len(out2) == 5
+    # 回测按日配额函数口径一致
+    d = pd.Timestamp("2026-12-07")
+    panel = pd.DataFrame({
+        "date": [d] * 7,
+        "code": ["P1", "P2", "P3", "P4", "T1", "T2", "T3"],
+        "s_pat": [80.0, 79.0, 75.0, 74.0, np.nan, np.nan, np.nan],
+        "s_trend": [np.nan, np.nan, np.nan, np.nan, 84.0, 82.0, 70.0],
+        "s_short": [80.0, 79.0, 75.0, 74.0, 84.0, 82.0, 70.0],
+    })
+    pk = tail._pick_quota_panel(panel, sp)
+    assert set(pk["code"]) == {"P1", "P2", "P3", "T1", "T2"}
 
