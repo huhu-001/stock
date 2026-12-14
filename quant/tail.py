@@ -33,7 +33,7 @@ from .timeutil import SESSIONS, is_trading_time, now_cn
 
 log = logging.getLogger(__name__)
 
-MODELS = {"short": "短线五只", "rule": "反转规则", "pattern": "尾盘回落型", "trend": "趋势回踩",
+MODELS = {"short": "短线五只", "hot": "热门强势", "rule": "反转规则", "pattern": "尾盘回落型", "trend": "趋势回踩",
           "ml": "ML模型", "combo": "综合精选"}
 
 # 短线精选（Top 5 综合配额版）：3 只尾盘回落型（震荡反弹）+ 2 只趋势回踩（上涨顺势），

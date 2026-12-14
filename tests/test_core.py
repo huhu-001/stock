@@ -553,3 +553,69 @@ def test_select_quota_3_pattern_2_trend_and_fallback():
     pk = tail._pick_quota_panel(panel, sp)
     assert set(pk["code"]) == {"P1", "P2", "P3", "T1", "T2"}
 
+
+def test_hot_prescreen_filters_board_limit_and_pos(cfg):
+    from quant import hot
+    spot = pd.DataFrame([
+        {"code": "000158", "name": "常山北明", "price": 20.0, "pct_chg": 5.7, "open": 19.0,
+         "high": 20.2, "low": 18.8, "prev_close": 18.92, "volume": 5e6, "amount": 10e9},
+        {"code": "600797", "name": "浙大网新", "price": 8.94, "pct_chg": 9.96, "open": 8.94,
+         "high": 8.94, "low": 8.94, "prev_close": 8.13, "volume": 2e5, "amount": 1.6e8},   # 涨停一字剔除
+        {"code": "300750", "name": "宁德时代", "price": 200.0, "pct_chg": 5.0, "open": 191.0,
+         "high": 201.0, "low": 190.0, "prev_close": 190.5, "volume": 1e6, "amount": 8e9},  # 创业板剔除
+        {"code": "600001", "name": "冲高回落", "price": 10.3, "pct_chg": 4.0, "open": 10.0,
+         "high": 10.9, "low": 9.9, "prev_close": 9.9, "volume": 1e6, "amount": 1e9},       # pos=0.4 < 0.6 剔除
+        {"code": "600002", "name": "小成交", "price": 10.5, "pct_chg": 5.0, "open": 10.0,
+         "high": 10.6, "low": 10.0, "prev_close": 10.0, "volume": 1e5, "amount": 1e8},     # 额<3亿剔除
+    ])
+    cand = hot.prescreen_spot(spot, cfg)
+    assert list(cand["code"]) == ["000158"]
+
+
+def test_hot_rank_uptrend_volume_and_scoring(cfg):
+    from quant import hot
+    dates = pd.bdate_range("2026-10-01", periods=65)
+    # 强势多头放量股 vs 空头反抽股
+    up_close = np.linspace(10.0, 14.0, 65)
+    dn_close = np.linspace(20.0, 12.0, 65)
+    def mk_df(closes, vol=1000.0, turn=8.0):
+        return pd.DataFrame({
+            "open": closes * 0.99, "high": closes * 1.02, "low": closes * 0.98,
+            "close": closes, "volume": np.full(len(closes), vol),
+            "amount": closes * vol * 100, "pct_chg": pd.Series(closes).pct_change().fillna(0).values * 100,
+            "turnover": np.full(len(closes), turn),
+        }, index=dates)
+
+    hist = {"000158": mk_df(up_close, vol=1000.0, turn=10.0),
+            "600010": mk_df(dn_close, vol=1000.0, turn=10.0)}
+    cand = pd.DataFrame([
+        {"code": "000158", "name": "强势龙头", "price": 14.8, "pct_chg": 5.7, "open": 14.1,
+         "high": 14.9, "low": 14.0, "prev_close": 14.0, "volume": 2500.0, "amount": 5e9,
+         "turnover": 15.0, "pos": 0.89},
+        {"code": "600010", "name": "空头反抽", "price": 12.6, "pct_chg": 5.0, "open": 12.1,
+         "high": 12.7, "low": 12.0, "prev_close": 12.0, "volume": 2500.0, "amount": 5e9,
+         "turnover": 15.0, "pos": 0.86},
+    ])
+    out = hot.rank_hot(cand, hist, hot.params(cfg), asof=dates[-1].date(),
+                       hot_sectors={"软件"}, industry_map={"000158": "软件"},
+                       scale_intraday=False)
+    assert list(out["代码"]) == ["000158"]
+    assert out["得分"].iloc[0] > 0 and "主线:软件" in out["特征"].iloc[0]
+
+
+def test_hot_zt_ladder_and_sentiment_gate(cfg):
+    from quant import hot
+    zt = pd.DataFrame([
+        {"代码": "000721", "名称": "西安饮食", "最新价": 10.05, "成交额": 1.6e9, "换手率": 31.5, "连板数": 6, "炸板次数": 8, "所属行业": "餐饮"},
+        {"代码": "600797", "名称": "浙大网新", "最新价": 8.94, "成交额": 1.6e8, "换手率": 1.7, "连板数": 3, "炸板次数": 0, "所属行业": "IT"},
+        {"代码": "300001", "名称": "特锐德", "最新价": 25.0, "成交额": 2e9, "换手率": 15.0, "连板数": 2, "炸板次数": 0, "所属行业": "电网"},
+    ])
+    lad = hot.zt_ladder(zt, cfg)
+    assert list(lad["代码"]) == ["000721", "600797"]   # 剔除创业板 300001
+    assert lad["板型"].tolist() == ["分歧回封", "一字/缩量板(难买)"]
+    hp = hot.params(cfg)
+    assert hot.hot_sentiment_gate(hp, 22.0) == "cold"
+    assert hot.hot_sentiment_gate(hp, 65.0) is None
+    assert hot.hot_sentiment_gate(hp, 80.0) == "overheat_warn"
+
+

@@ -9,6 +9,7 @@
   python3 main.py monitor                             # 盘中监控自选股
   python3 main.py chart 600519 -s macd,mean_reversion # 生成个股K线图
   python3 main.py tail                                # 尾盘选股（建议每天 14:30 运行）
+  python3 main.py hot                                 # 热门强势选股（全市场主板，与 tail 双轨并行）
   python3 main.py tail --backtest                     # 回测两个尾盘模型（反转规则 vs ML）
   python3 main.py tail -m ml                          # 以 ML 模型为主输出
   python3 main.py tail --fast                         # 只跑三个模型，跳过扩展数据评估
@@ -453,6 +454,121 @@ def cmd_tail(args, cfg):
     print("\n" + DISCLAIMER)
 
 
+def cmd_hot(args, cfg):
+    from quant import deep, hot, tail
+    from quant.marketdata import MarketData
+    from quant.notifier import Notifier
+    from quant.report import build_report
+    from quant.screener import _progress, get_spot_safe
+    from quant.timeutil import is_trading_time, now_cn
+
+    provider = make_provider(cfg, demo=args.demo)
+    out_dir = Path(cfg["output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hp = hot.params(cfg)
+    if args.top:
+        hp["top_n"] = int(args.top)
+
+    if not is_trading_time() and not args.demo:
+        print("提示：当前不在交易时段，将使用最新行情（收盘后即为收盘数据）。")
+    spot = get_spot_safe(provider)
+    if spot is None or spot.empty:
+        print("⚠ 实时行情获取失败，热门强势选股需要全市场行情，请稍后重试。")
+        return
+
+    # 1) 复盘之前的「热门强势」选股
+    extra = []
+    rev_sum, rev_detail = tail.review(provider, cfg, spot=spot, model="hot")
+    if not rev_sum.empty:
+        print(f"\n📋 {tail.MODELS['hot']} · 历史选股复盘（相对选股价）:\n")
+        print(rev_sum.tail(10).to_string(index=False))
+        done = rev_detail[rev_detail["状态"] == "已收盘"]
+        if not done.empty:
+            print(f"\n  累计 {len(done)} 笔：次日收盘平均 {done['次日收盘%'].mean():+.2f}%，"
+                  f"上涨占比 {(done['次日收盘%'] > 0).mean() * 100:.0f}%，"
+                  f"次日最高平均 {done['次日最高%'].mean():+.2f}%")
+        extra.append((f"{tail.MODELS['hot']} · 历史选股复盘", rev_sum.tail(15)))
+    if args.review:
+        if rev_sum.empty:
+            print("\n暂无热门强势历史选股记录，先运行 `python3 main.py hot` 积累样本。")
+        print("\n" + DISCLAIMER)
+        return
+
+    # 2) 市场情绪 + 主线板块 + 涨停池
+    market, hot_sectors, industry_map, ladder = None, set(), {}, pd.DataFrame()
+    if not args.demo and not args.fast:
+        try:
+            md = MarketData(Path(cfg["data"]["cache_dir"]).parent / "archive")
+            market = deep.collect_market(md, spot)
+            print("\n🌡 " + deep.market_text(market))
+            if market.get("hot") is not None and "板块" in market["hot"].columns:
+                hot_sectors = set(market["hot"]["板块"].astype(str))
+            industry_map = market.get("industry") or {}
+            ladder = hot.zt_ladder(market.get("zt"), cfg, hp)
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠ 市场情绪/涨停池获取失败，跳过主线加分与涨停梯队（{e}）")
+
+    temp_score = None if market is None else market.get("score")
+    gate = hot.hot_sentiment_gate(hp, temp_score)
+    if gate == "overheat_warn":
+        print(f"\n⚠ 情绪偏热（温度 {temp_score}/100 ≥ 75）：热门票高位分歧大、容易吃大面，务必控仓且不追一字/直线拉升。")
+
+    # 3) 筛选可参与的热门强势股
+    res, hist, n_cand = pd.DataFrame(), {}, 0
+    if gate == "cold" and not args.force:
+        print(f"\n🔥 {now_cn():%Y-%m-%d %H:%M} 热门强势今日空仓观望：市场情绪偏冷"
+              f"（温度 {temp_score}/100 < {float(hp['min_temp']):.0f}），接力易吃核按钮（加 --force 可查看观察名单）。\n")
+    else:
+        res, hist, n_cand = hot.pick_hot(provider, cfg, spot=spot, hot_sectors=hot_sectors,
+                                         industry_map=industry_map, progress=_progress,
+                                         hp_override=hp)
+        if res.empty:
+            print(f"\n🔥 {now_cn():%Y-%m-%d %H:%M} 今日无满足条件的热门强势标的（全市场主板初筛 {n_cand} 只）。\n")
+        else:
+            print(f"\n🔥 {now_cn():%Y-%m-%d %H:%M} 热门强势 · 可参与 Top {len(res)}"
+                  f"（全市场主板 · 成交额≥{float(hp['min_amount']) / 1e8:.0f}亿 · "
+                  f"涨{hp['pct_min']}~{hp['pct_max']}% · 未封板可买）\n")
+            print(res.to_string(index=False))
+            csv = out_dir / f"热门强势_{now_cn():%Y%m%d}.csv"
+            res.to_csv(csv, index=False, encoding="utf-8-sig")
+            print(f"\n表格已保存（可用 Excel 打开）: {csv}")
+            path = tail.save_picks(res, out_dir, model="hot")
+            if path:
+                print(f"已保存: {path}（明天运行 hot/auction 自动复盘与竞价验证）")
+
+    # 4) 涨停换手梯队（次日观察，不计入今日买入复盘）
+    if not ladder.empty:
+        print(f"\n📈 今日主板涨停梯队 Top {len(ladder)}（仅作次日竞价/分歧观察，一字板难买）\n")
+        print(ladder.to_string(index=False))
+
+    print("\n说明：热门强势走高弹性动量路线（全市场主板，与稳健低吸的 tail 双轨并行），"
+          "波动与回撤远大于 tail，务必严格执行止损、不重仓追高；建议短线 1~2 日内兑现。")
+
+    ncfg = cfg["monitor"]["notify"]
+    if args.no_notify:
+        ncfg = {**ncfg, "macos": False, "webhook": {}}
+    n = Notifier(ncfg, out_dir / "alerts.log")
+    if res.empty:
+        msg = "今日空仓观望（市场情绪偏冷）" if gate == "cold" else "今日无满足条件的热门强势标的"
+        n.send("热门强势", msg, "info")
+    else:
+        body = "；".join(f"{r['名称']}({r['代码']}) {r['涨幅%']:+.1f}% 额{r['成交额(亿)']:.1f}亿"
+                        for _, r in res.iterrows())
+        n.send(f"热门强势 Top {len(res)}", body, "buy")
+
+    stamp = now_cn().strftime("%Y%m%d_%H%M")
+    tables = []
+    if not ladder.empty:
+        tables.append(("今日主板涨停梯队（次日观察）", ladder))
+    p = build_report(f"热门强势 Top {int(hp['top_n'])} · {now_cn():%Y-%m-%d}", res, hist,
+                     ["ma_cross", "macd"], out_dir / f"hot_{stamp}.html", max_charts=args.charts,
+                     subtitle=f"全市场主板 · 大资金强势未封板（额≥{float(hp['min_amount']) / 1e8:.0f}亿，与稳健 tail 双轨并行）",
+                     cfg=cfg,
+                     extra_tables=tables + extra)
+    _open(p, args.no_open)
+    print("\n" + DISCLAIMER)
+
+
 def cmd_market(args, cfg):
     from quant import deep
     from quant.marketdata import MarketData
@@ -639,6 +755,15 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--no-notify", action="store_true")
     t.add_argument("--fast", action="store_true", help="跳过扩展数据评估（只跑三个模型，更快）")
 
+    h = sub.add_parser("hot", help="热门强势选股（全市场主板，与稳健 tail 双轨并行）")
+    h.add_argument("--review", action="store_true", help="只复盘之前的热门强势选股结果")
+    h.add_argument("--top", type=int, default=None, help="输出前 N 只（默认读 config.yaml 的 hot.top_n）")
+    h.add_argument("--charts", type=int, default=10)
+    h.add_argument("--no-open", action="store_true")
+    h.add_argument("--no-notify", action="store_true")
+    h.add_argument("--fast", action="store_true", help="跳过市场情绪与涨停池，仅按行情与日线精排")
+    h.add_argument("--force", action="store_true", help="情绪偏冷时也输出观察名单")
+
     sub.add_parser("check", help="测试各数据源是否可用")
 
     f = sub.add_parser("factors", help="复盘各经验因子的次日命中率（校准综合评估权重）")
@@ -659,7 +784,7 @@ def main(argv=None):
                         format="%(levelname)s %(name)s: %(message)s")
     cfg = load_config(args.config)
     {"strategies": cmd_strategies, "screen": cmd_screen, "monitor": cmd_monitor,
-     "chart": cmd_chart, "update": cmd_update, "tail": cmd_tail,
+     "chart": cmd_chart, "update": cmd_update, "tail": cmd_tail, "hot": cmd_hot,
      "check": cmd_check, "factors": cmd_factors, "market": cmd_market,
      "auction": cmd_auction}[args.cmd](args, cfg)
 

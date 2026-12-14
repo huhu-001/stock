@@ -87,6 +87,25 @@ tail:
     max_depth: 3
     min_samples_leaf: 200
 
+# ---------- 热门强势选股（python3 main.py hot，与稳健 tail 双轨并行） ----------
+# 面向全市场主板（不受 zz500 限制），聚焦大资金深度介入的强势未封板个股 + 涨停换手梯队。
+# 同样自动保存 picks_hot_YYYYMMDD.csv，接入次日复盘与 9:25 竞价验证。
+hot:
+  top_n: 5                     # 每日输出前 N 只可参与的热门强势股
+  min_amount: 300000000        # 最低当日成交额（元）：默认 3 亿（大资金主战场）
+  min_price: 3.0               # 剔除低价股
+  pct_min: 3.0                 # 当日涨幅下限 %（确认走强）
+  pct_max: 8.8                 # 当日涨幅上限 %（排除已封死涨停买不进的票）
+  min_pos: 0.60                # 日内收盘位置下限（排除冲高回落长上影）
+  min_vol_ratio: 1.2           # 相对 20 日均量倍数下限（需有增量资金）
+  min_turnover: 2.0            # 换手率下限 %（日线有换手时生效）
+  max_turnover: 50.0           # 换手率上限 %（防极端死亡换手）
+  max_r5: 0.35                 # 5 日累计涨幅上限（防连续涨停末期接盘）
+  require_uptrend: true        # 收盘 ≥ MA20 且 MA5 ≥ MA20（不做空头反抽）
+  candidate_pool: 45           # 初筛取前 N 只拉日线精排
+  min_temp: 30                 # 市场情绪温度 < 30（冰点/深低迷）空仓观望，可用 --force 强制查看
+  ladder_n: 10                 # 涨停换手梯队展示前 N 只（仅次日观察）
+
 # ---------- 扩展数据评估（tail 第 3 步 / market / auction） ----------
 deep:
   big_order_amount: 200000     # 大单阈值：单笔成交额 ≥ 20 万元
