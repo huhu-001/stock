@@ -765,6 +765,10 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--fast", action="store_true", help="跳过市场情绪与涨停池，仅按行情与日线精排")
     h.add_argument("--force", action="store_true", help="情绪偏冷时也输出观察名单")
 
+    ov = sub.add_parser("overnight", help="14:30 尾盘隔夜训练、回测和观察名单")
+    ov.add_argument("--refresh", action="store_true", help="更新新浪 15 分钟线")
+    ov.add_argument("--swing", action="store_true", help="比较持有 1 至 3 个交易日及提前退出策略")
+    ov.add_argument("--asof", help="按给定信号日回放，如 20261211")
     hp = sub.add_parser("hot_predict", help="盘后预测次日强势和 T+1 盈利，自动回测")
     hp.add_argument("--refresh", action="store_true", help="更新指数股票池及独立日线缓存")
     hp.add_argument("--asof", help="仅使用截至该日的数据，如 20261211")
@@ -787,6 +791,9 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING,
                         format="%(levelname)s %(name)s: %(message)s")
     cfg = load_config(args.config)
+    if args.cmd == "overnight":
+        from quant.overnight import run
+        return run(args, cfg)
     if args.cmd == "hot_predict":
         from quant.hot_predict import run
         return run(args, cfg)
