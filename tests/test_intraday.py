@@ -63,9 +63,9 @@ def test_walk_forward_and_feature_cutoff(monkeypatch):
                                   partial[cols].reset_index(drop=True))
     rank = model.rank_rules
 
-    def check(train, sample, rules):
+    def check(train, sample, rules, count=5):
         assert train.day.max()+model.GAP <= sample.day.min()
-        return rank(train, sample, rules)
+        return rank(train, sample, rules, count)
 
     monkeypatch.setattr(model, "rank_rules", check)
     report, history, live, winner = model.evaluate(full, dates)

@@ -148,7 +148,7 @@ def by_market(train, sample):
     return result
 
 
-def rank_rules(train, sample, rules=RULES):
+def rank_rules(train, sample, rules=RULES, count=5):
     """同一信号时点计算排名。模型只拟合已走完五个可卖日的样本。"""
     fit = train.dropna(subset=["hit", "utility"])
     if fit.empty or sample.empty:
@@ -167,7 +167,7 @@ def rank_rules(train, sample, rules=RULES):
                                                  random_state=42)
             model.fit(fit[INPUTS], fit[key])
             scores[name] = model.predict(sample[INPUTS])
-    return {name: picks(sample, scores[name]) for name in rules}
+    return {name: picks(sample, scores[name], count) for name in rules}
 
 
 def stats(rows):
@@ -194,7 +194,7 @@ def stats(rows):
             "最差单笔%": 100*pnl.min(), "综合分": 100*rows.utility.fillna(0).mean()}
 
 
-def evaluate(f, dates):
+def evaluate(f, dates, watch_count=5, qlib_dir=None):
     last = len(dates) - 1
     test = last - GAP - TEST + 1
     valid = test - GAP - VALID
@@ -207,6 +207,11 @@ def evaluate(f, dates):
         if sample.day.nunique() != size:
             raise SystemExit("盘中回放期间缺少交易日")
         results = rank_rules(train, sample, [*RULES, EXTRA])
+        if qlib_dir is not None:
+            from .qlib_model import predict
+            scores = predict(train, sample, INPUTS + FACTORS, qlib_dir, GAP)
+            for name, score in scores.items():
+                results[name] = picks(sample, score)
         for name, rows in {POOL: sample, **results}.items():
             records.append(dict(阶段=label, 规则=name, 开始=dates[first], 结束=dates[first+size-1],
                                 **stats(rows)))
@@ -215,6 +220,6 @@ def evaluate(f, dates):
         if label == "验证":
             winner = max((r for r in records if r["规则"] in RULES), key=lambda r: r["综合分"])["规则"]
     # 单独记录追加实验的前五，只用于今后的逐日跟踪，不把它作为验证期赢家。
-    live = rank_rules(f[f.day <= last-GAP], f[f.day == last], [EXTRA])[EXTRA]
+    live = rank_rules(f[f.day <= last-GAP], f[f.day == last], [EXTRA], count=watch_count)[EXTRA]
     live = live.assign(规则=EXTRA)
     return pd.DataFrame(records), pd.concat(history), live, winner

@@ -1,0 +1,90 @@
+"""Qlib 对接本地盘后数据。训练标签使用同一套 T+1 模拟净收益。"""
+import numpy as np
+import pandas as pd
+
+QLIB_MODEL = "Qlib LightGBM"
+DOUBLE = "DoubleEnsemble"
+VALID_DAYS = 10
+SEED = 42
+PARAMS = dict(learning_rate=.04, num_leaves=15, min_data_in_leaf=300, lambda_l2=1.,
+              num_threads=4, seed=SEED, deterministic=True, force_col_wise=True, verbosity=-1)
+
+
+def split_history(train, sample, gap):
+    """只用预测前已完全结算的历史，内部验证前也留出完整持有期。"""
+    if sample.empty or train.empty or train.day.max() + gap >= sample.day.min():
+        raise ValueError("Qlib 训练与预测之间需要完整的持有期隔离")
+    settled = train.dropna(subset=["pnl"])
+    days = np.sort(settled.day.unique())
+    if len(days) <= VALID_DAYS:
+        raise ValueError("Qlib 内部验证历史不足")
+    first = days[-VALID_DAYS]
+    fit = settled[settled.day < first - gap]
+    valid = settled[settled.day >= first]
+    if len(fit) < 2 or fit.date.max() >= valid.date.min() or valid.date.max() >= sample.date.min():
+        raise ValueError("Qlib 训练、内部验证和预测日期必须有序且互不重叠")
+    return fit, valid
+
+
+def predict(train, sample, factors, experiment_dir, gap):
+    import qlib
+    from qlib.config import C
+    from qlib.contrib.model.double_ensemble import DEnsembleModel
+    from qlib.contrib.model.gbdt import LGBModel
+    from qlib.data.dataset import DatasetH
+    from qlib.data.dataset.handler import DataHandlerLP
+    from qlib.workflow import R
+
+    class StableEnsemble(DEnsembleModel):
+        def feature_selection(self, df_train, loss_values):
+            # Qlib 0.9.7 通过 set 返回列名，需要固定跨进程列顺序。
+            return super().feature_selection(df_train, loss_values).sort_values()
+
+    fit, valid = split_history(train, sample, gap)
+
+    def panel(rows, labels):
+        features = rows[factors].copy()
+        features.index = pd.MultiIndex.from_frame(rows[["date", "code"]],
+                                                  names=["datetime", "instrument"])
+        targets = pd.DataFrame({"net_return": labels}, index=features.index)
+        return pd.concat({"feature": features, "label": targets}, axis=1)
+
+    if not C.registered:
+        qlib.init(provider_uri=str(experiment_dir.parent))
+    frame = pd.concat([panel(fit, fit.pnl.to_numpy()), panel(valid, valid.pnl.to_numpy()),
+                       panel(sample, np.nan)]).sort_index()
+    dataset = DatasetH(DataHandlerLP.from_df(frame), segments={
+        "train": (fit.date.min(), fit.date.max()),
+        "valid": (valid.date.min(), valid.date.max()),
+        "test": (sample.date.min(), sample.date.max()),
+    })
+    models = {
+        QLIB_MODEL: LGBModel(loss="mse", num_boost_round=80, early_stopping_rounds=0, **PARAMS),
+        DOUBLE: StableEnsemble(loss="mse", num_models=3, epochs=80, decay=1.,
+                               enable_sr=True, enable_fs=True, **PARAMS),
+    }
+    uri = experiment_dir.resolve().as_uri()
+    target_index = pd.MultiIndex.from_frame(sample[["date", "code"]],
+                                           names=["datetime", "instrument"])
+    scores = {}
+    for name, model in models.items():
+        with R.start(experiment_name="hot_predict", uri=uri, recorder_name=f"{name}_{sample.date.min():%Y%m%d}"):
+            R.log_params(model=name, train_end=str(fit.date.max().date()),
+                         valid_start=str(valid.date.min().date()), valid_end=str(valid.date.max().date()),
+                         predict_start=str(sample.date.min().date()), predict_end=str(sample.date.max().date()),
+                         target="net_return", seed=SEED, submodels=getattr(model, "num_models", 1))
+            if name == DOUBLE:
+                # 上游特征置换与采样使用 NumPy 全局随机数。
+                state = np.random.get_state()
+                try:
+                    np.random.seed(SEED)
+                    model.fit(dataset)
+                finally:
+                    np.random.set_state(state)
+            else:
+                model.fit(dataset, verbose_eval=0)
+            result = model.predict(dataset).reindex(target_index)
+            if not np.isfinite(result).all():
+                raise ValueError(f"{name} 输出缺少股票或日期")
+            scores[name] = pd.Series(result.to_numpy(), index=sample.index)
+    return scores

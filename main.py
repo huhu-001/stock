@@ -777,6 +777,8 @@ def build_parser() -> argparse.ArgumentParser:
     hp = sub.add_parser("hot_predict", help="盘后预测次日强势和 T+1 盈利，自动回测")
     hp.add_argument("--refresh", action="store_true", help="更新指数股票池及独立日线缓存")
     hp.add_argument("--asof", help="仅使用截至该日的数据，如 20261211")
+    hp.add_argument("--news", action="store_true", help="用本地 Ollama 复核盘后新闻和公告，仅当日使用")
+    hp.add_argument("--qlib", action="store_true", help="同口径回测 Qlib LightGBM 和 DoubleEnsemble")
     sub.add_parser("check", help="测试各数据源是否可用")
 
     f = sub.add_parser("factors", help="复盘各经验因子的次日命中率（校准综合评估权重）")

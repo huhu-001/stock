@@ -1,7 +1,6 @@
 """同一份盘后行情的盘中机会、持仓风险及逐笔回放。"""
 from html import escape
 
-
 from .data import market_prefix
 from .intraday import EXTRA, POOL, evaluate, prepare
 from .swing_report import spark
@@ -19,7 +18,7 @@ def comparison(summary, winner, phase):
 <tbody>{''.join(rows)}</tbody></table></section>"""
 
 
-def write_page(path, summary, live, winner, bars, dates, legacy):
+def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None):
     test = summary[summary.阶段 == "测试"].set_index("规则")
     valid = summary[summary.阶段 == "验证"].iloc[0]
     chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
@@ -37,6 +36,8 @@ def write_page(path, summary, live, winner, bars, dates, legacy):
         vals = "".join(f"<td>{study[c]:.2f}%</td>" for c in cols)
         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
     stamp = dates[-1].strftime("%Y%m%d")
+    extra = news_block(reviewed, stamp) if reviewed else ""
+    heading = "消息复核后前五" if reviewed else "市场分组实验前五"
     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>盘中观察 · {dates[-1]:%Y-%m-%d}</title>
 <style>
@@ -53,11 +54,12 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
 <h1>盘中上涨机会 · 仅作模拟跟踪</h1>
 <aside>原先选出的「{winner}」在测试期单笔净均值 {chosen['单笔净均值%']:+.2f}%，同期候选池 {pool['单笔净均值%']:+.2f}%。
 下表「市场分组」是看过首轮结果后增加的实验，单笔净均值 {study['单笔净均值%']:+.2f}%，尚未独立验证。</aside>
-<h2>下个交易日 · 市场分组实验前五</h2>
+{extra}
+<h2>下个交易日 · {heading}</h2>
 <p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。观察条件在收盘后固定。仅在次日开盘严格低于上限时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
 <section><table><thead><tr><th>观察股</th><th>收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘条件 / 元</th><th>近 20 日</th></tr></thead>
 <tbody>{''.join(cards)}</tbody></table></section>
-<h2>盘中最高价相对买入价涨了多少</h2>
+<h2>原量化规则 · 盘中最高价相对买入价涨了多少</h2>
 <p>测试信号日 {study.开始:%Y-%m-%d} 至 {study.结束:%Y-%m-%d}。市场分组共 {study.信号} 个信号，模拟买入 {study.开盘成交} 笔。
 各期限按该段行情完整的笔数计算。三日、五日统计从首个可卖日起累计，排除买入日。</p>
 <section><table><thead><tr><th>观察时段</th><th>有效笔数</th><th>高于买入价</th><th>达到 1%</th><th>达到 2%</th>
@@ -74,14 +76,21 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
 若无法判断日内高低顺序，按先到低点估计浮亏。日线无法确保实际成交。</p>
 <p>首轮五种规则只按验证期综合分选一项。综合分奖励在 1、3、5 个可卖日内涨到 1% 和 2%，扣除深度浮亏惩罚，计入模拟净收益。
 市场分组另用 23 个量价因子，按上涨家数占比匹配历史权重。参照
-<a href="https://github.com/microsoft/qlib/blob/main/qlib/contrib/data/loader.py">Qlib Alpha158</a> 的公开公式，未使用大模型或新闻。
+<a href="https://github.com/microsoft/qlib/blob/main/qlib/contrib/data/loader.py">Qlib Alpha158</a> 的公开公式，历史回放未使用大模型或新闻。
 使用当前主板股票池与前复权日线，有幸存者偏差。信号可重叠，未模拟资金占用。</p></details>
 <footer><a href="盘中对比_{stamp}.csv">全部统计</a>　<a href="盘中明细_{stamp}.csv">逐笔回放</a>　
-<a href="盘中观察_{stamp}.csv">观察名单</a>　<a href="{escape(legacy.name)}">原收盘模型报告</a></footer></body></html>""", encoding="utf-8")
+<a href="盘中观察_{stamp}.csv">原量化名单</a>　<a href="{escape(legacy.name)}">原收盘模型报告</a></footer></body></html>""", encoding="utf-8")
 
 
-def publish(out, bars, base, dates, legacy):
-    summary, history, live, winner = evaluate(prepare(bars, base, dates), dates)
+def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", use_qlib=False):
+    summary, history, live, winner = evaluate(prepare(bars, base, dates), dates,
+                                             watch_count=10 if news else 5,
+                                             qlib_dir=out / "qlib_runs" if use_qlib else None)
+    reviewed = None
+    if news:
+        from .news import review_live
+        reviewed = review_live(out, bars, live, dates[-1], model)
+    live = live.head(5)
     stamp = dates[-1].strftime("%Y%m%d")
     keys = dict(date="信号日", code="代码", name="名称", close="收盘", r1="涨幅", r5="五日涨幅",
                 volume_ratio="量比", cap="开盘上限不含", breadth="五日市场上涨占比")
@@ -99,4 +108,40 @@ def publish(out, bars, base, dates, legacy):
     print(f"盘中观察 · 追加实验，首个可卖日曾涨 2% 占 {test['次日达2%']:.1f}%，"
           f"模拟单笔净均值 {test['单笔净均值%']:+.2f}%，仅供跟踪。")
     print(page)
+    if reviewed:
+        combined = out / f"消息观察_{stamp}.html"
+        write_page(combined, summary, reviewed[0].head(5), winner, bars, dates, legacy, reviewed)
+        print(combined)
     return page
+
+
+def news_block(reviewed, stamp):
+    ranked, info, snapshot = reviewed
+    links = []
+    for item in info["资料"]:
+        num = item["编号"]
+        sent = "提交模型" if num in info["送审编号"] else "存档"
+        links.append(f'<li id="item{num}">{escape(item["时间"])} · {escape(item["代码"])} · '
+                     f'{escape(item["来源"])} · {sent}　<a href="{escape(item["链接"])}" '
+                     f'target="_blank" rel="noopener">{escape(item["标题"])}</a></li>')
+    changes = []
+    for _, r in ranked.iterrows():
+        ref = f' <a href="#item{r.依据编号}">#{r.依据编号}</a>' if r.依据编号 else ""
+        changes.append(f"<tr><td>{escape(r['name'])}</td><td>{r.原排名}</td><td>{r.排名}</td>"
+                       f"<td>{r.调整:+d}</td><td>{escape(r.消息)}{ref}</td></tr>")
+    unavailable = "、".join(info["数据缺失"])
+    status = escape(info["状态"])
+    status += " · " + (escape(info["风格"]) if status == "已复核" else "保留量化原排名")
+    return f"""<h2>消息复核 · {status}</h2>
+<p>截至 {escape(info['时点'])}，采集 {len(links)} 条，选取 {len(info["送审编号"])} 条。模型为本机 {escape(info['模型'])}。
+{escape(info['市场依据'])} {('来源异常 ' + escape(unavailable)) if unavailable else ''}</p>
+<aside>行情回放仅适用于原量化规则。消息调整从本期开始记录，尚无历史业绩。未取得消息不代表没有风险。</aside>
+<details open><summary>原量化前十与复核后顺序</summary>
+<section><table><thead><tr><th>股票</th><th>原排名</th><th>复核排名</th><th>调整分</th><th>事件</th></tr></thead>
+<tbody>{''.join(changes)}</tbody></table></section>
+<p>原名次减调整分后越小越靠前，同分保留原顺序。防守时五日涨幅超过 8% 或量比超过 2 扣 2 分。
+进取时当日涨幅为正且不超过 4%、五日涨幅不超过 8%、量比大于 1 且不超过 2 加 1 分。通过标题核对的利好加 2 分、风险扣 3 分，风险优先。</p></details>
+<details><summary>查阅消息来源与时间</summary><p>东方财富公司公告近七天、个股新闻近三天、财联社当日快讯。
+检索只覆盖部分报道，财联社链接指向电报列表。模型读取标题和摘要。</p><ol>{''.join(links)}</ol>
+<a href="{snapshot.name}">本次消息快照</a>　<a href="消息复核_{stamp}.csv">全部复核排名</a>　
+<a href="盘中观察_{stamp}.html">未调整的量化前五</a></details>"""

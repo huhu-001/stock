@@ -105,10 +105,10 @@ def scores(train, sample, target):
     return result
 
 
-def picks(sample, score):
+def picks(sample, score, count=5):
     ordered = sample.assign(score=score).sort_values(
         ["day", "score", "code"], ascending=[True, False, True])
-    top = ordered.groupby("day").head(5).copy()
+    top = ordered.groupby("day").head(count).copy()
     top["排名"] = top.groupby("day").cumcount() + 1
     return top
 
@@ -321,7 +321,9 @@ def run(args, cfg):
     from .intraday_report import publish
     intraday = None
     if len(dates) - df.day.min() >= MIN_HISTORY:
-        intraday = publish(out, bars, df, dates, page)
+        intraday = publish(out, bars, df, dates, page, news=getattr(args, "news", False),
+                           model=cfg.get("news", {}).get("model", "qwen3.5:latest"),
+                           use_qlib=getattr(args, "qlib", False))
     else:
         print("历史长度仅支持原收盘模型，已跳过五日盘中回放。")
     write_page(page, forecasts, report, bars, dates, comparison, intraday)
