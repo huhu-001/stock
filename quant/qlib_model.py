@@ -2,6 +2,8 @@
 import numpy as np
 import pandas as pd
 
+from .hot_predict import picks
+
 QLIB_MODEL = "Qlib LightGBM"
 DOUBLE = "DoubleEnsemble"
 VALID_DAYS = 10
@@ -24,6 +26,14 @@ def split_history(train, sample, gap):
     if len(fit) < 2 or fit.date.max() >= valid.date.min() or valid.date.max() >= sample.date.min():
         raise ValueError("Qlib 训练、内部验证和预测日期必须有序且互不重叠")
     return fit, valid
+
+
+def rank_live(sample, scores):
+    """保留每个模型各自的截面前五。"""
+    return pd.concat([
+        picks(sample, score).assign(模型=name)
+        for name, score in scores.items()
+    ], ignore_index=True)
 
 
 def predict(train, sample, factors, experiment_dir, gap):
@@ -50,7 +60,7 @@ def predict(train, sample, factors, experiment_dir, gap):
         return pd.concat({"feature": features, "label": targets}, axis=1)
 
     if not C.registered:
-        qlib.init(provider_uri=str(experiment_dir.parent))
+        qlib.init()
     frame = pd.concat([panel(fit, fit.pnl.to_numpy()), panel(valid, valid.pnl.to_numpy()),
                        panel(sample, np.nan)]).sort_index()
     dataset = DatasetH(DataHandlerLP.from_df(frame), segments={

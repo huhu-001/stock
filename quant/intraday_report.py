@@ -2,7 +2,7 @@
 from html import escape
 
 from .data import market_prefix
-from .intraday import EXTRA, POOL, evaluate, prepare
+from .intraday import EXTRA, FACTORS, GAP, INPUTS, POOL, evaluate, prepare
 from .swing_report import spark
 
 
@@ -18,7 +18,27 @@ def comparison(summary, winner, phase):
 <tbody>{''.join(rows)}</tbody></table></section>"""
 
 
-def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None):
+def model_watch_table(model_live, bars):
+    if model_live is None or model_live.empty:
+        return ""
+    groups = []
+    for name, frame in model_live.groupby("模型", sort=False):
+        rows = []
+        for _, row in frame.iterrows():
+            url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
+            series = bars[bars.code == row.code].sort_values("date").close.tail(20)
+            rows.append(f"""<tr><td>{row.排名}</td><td><a href="{url}" target="_blank" rel="noopener">
+{escape(row['name'])}</a><small>{row.code}</small></td><td>{row.close:.2f}</td>
+<td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td><td>{row.score:.4f}</td>
+<td>{spark(list(series))}</td></tr>""")
+        groups.append(f"""<h3>{escape(name)} · 当日预测前五</h3><section><table>
+<thead><tr><th>排名</th><th>股票</th><th>收盘</th><th>今日涨幅</th><th>量比</th><th>预测排序分</th><th>近 20 日</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></section>""")
+    return f"""<h2>Qlib 模型的当日候选</h2><p>两张名单各由对应模型直接排序，未做新闻调整。
+历史测试期单笔净均值为负，以下名单用于核对模型实际输出。</p>{''.join(groups)}"""
+
+
+def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None, model_live=None):
     test = summary[summary.阶段 == "测试"].set_index("规则")
     valid = summary[summary.阶段 == "验证"].iloc[0]
     chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
@@ -37,6 +57,7 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None):
         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
     stamp = dates[-1].strftime("%Y%m%d")
     extra = news_block(reviewed, stamp) if reviewed else ""
+    model_tables = model_watch_table(model_live, bars)
     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>盘中观察 · {dates[-1]:%Y-%m-%d}</title>
@@ -59,6 +80,7 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
 <p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。观察条件在收盘后固定。仅在次日开盘严格低于上限时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
 <section><table><thead><tr><th>观察股</th><th>收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘条件 / 元</th><th>近 20 日</th></tr></thead>
 <tbody>{''.join(cards)}</tbody></table></section>
+{model_tables}
 <h2>原量化规则 · 盘中最高价相对买入价涨了多少</h2>
 <p>测试信号日 {study.开始:%Y-%m-%d} 至 {study.结束:%Y-%m-%d}。市场分组共 {study.信号} 个信号，模拟买入 {study.开盘成交} 笔。
 各期限按该段行情完整的笔数计算。三日、五日统计从首个可卖日起累计，排除买入日。</p>
@@ -83,9 +105,18 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
 
 
 def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", use_qlib=False):
-    summary, history, live, winner = evaluate(prepare(bars, base, dates), dates,
+    prepared = prepare(bars, base, dates)
+    summary, history, live, winner = evaluate(prepared, dates,
                                              watch_count=10 if news else 5,
                                              qlib_dir=out / "qlib_runs" if use_qlib else None)
+    model_live = None
+    if use_qlib:
+        from .qlib_model import predict, rank_live
+        last = len(dates) - 1
+        train = prepared[prepared.day < last-GAP]
+        sample = prepared[prepared.day == last]
+        scores = predict(train, sample, INPUTS + FACTORS, out / "qlib_runs", GAP)
+        model_live = rank_live(sample, scores)
     reviewed = None
     if news:
         from .news import review_live
@@ -100,17 +131,22 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", 
     cols = ["规则", "排名", *keys]
     files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
              "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
+    if model_live is not None:
+        model_cols = ["模型", "排名", *keys, "score"]
+        files["Qlib模型观察"] = model_live[model_cols].rename(
+            columns={**keys, "score": "预测排序分"})
     for name, frame in files.items():
         frame.to_csv(out / f"{name}_{stamp}.csv", encoding="utf-8-sig", index=False)
     page = out / f"盘中观察_{stamp}.html"
-    write_page(page, summary, live, winner, bars, dates, legacy)
+    write_page(page, summary, live, winner, bars, dates, legacy, model_live=model_live)
     test = summary[(summary.阶段 == "测试") & (summary.规则 == EXTRA)].iloc[0]
     print(f"盘中观察 · 追加实验，首个可卖日曾涨 2% 占 {test['次日达2%']:.1f}%，"
           f"模拟单笔净均值 {test['单笔净均值%']:+.2f}%，仅供跟踪。")
     print(page)
     if reviewed:
         combined = out / f"消息观察_{stamp}.html"
-        write_page(combined, summary, reviewed[0].head(5), winner, bars, dates, legacy, reviewed)
+        write_page(combined, summary, reviewed[0].head(5), winner, bars, dates, legacy,
+                   reviewed, model_live)
         print(combined)
     return page
 

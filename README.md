@@ -54,7 +54,7 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
 .venv-qlib/bin/python main.py hot_predict --qlib --news
 ```
 
-- `--qlib` 通过 Qlib 的 `DatasetH` 和 `LGBModel`、`DEnsembleModel` 拟合模拟净收益。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。追加实验会出现在盘中对比及明细，训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
+- `--qlib` 通过 Qlib 的 `DatasetH` 和 `LGBModel`、`DEnsembleModel` 拟合模拟净收益。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。盘中报告增加两模型各自的当日独立前五名单，保存至 `Qlib模型观察_信号日.csv`。这些名单不自动替换原市场分组名单，历史扣费收益未优于候选池。回测明细、训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
 - `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
 - 开源资源索引可用于查找因子库和研究框架。[awesome-ai-quant](https://github.com/vicfei/awesome-ai-quant) · [awesome-quant](https://github.com/thuquant/awesome-quant)
 
