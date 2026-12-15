@@ -14,6 +14,7 @@ INPUTS = FEATURES + ["distance", "range5", "range20", "rebound", "upper", "activ
 RULES = ["近期振幅", "缩量回踩", "低位回升", "盘中触达", "回撤约束"]
 POOL = "全部候选"
 EXTRA = "市场分组"
+MERGED = "三模型合并"
 FACTORS = ["KMID", "KLEN", "KLOW", "KUP", "KSFT"] + [
     f"{name}{n}" for n in (5, 10, 20) for name in ("MA", "MAX", "MIN", "CNTP", "VMA", "RSV")]
 
@@ -194,6 +195,92 @@ def stats(rows):
             "最差单笔%": 100*pnl.min(), "综合分": 100*rows.utility.fillna(0).mean()}
 
 
+def merge_top_lists(sample, lists, count=5):
+    """三方前五采用等权 Borda 名次，名单缺席记零，避免模型分数尺度不可比。"""
+    votes = []
+    for name, frame in lists.items():
+        if frame is None or frame.empty:
+            continue
+        part = frame[["day", "code", "排名"]].copy()
+        part["票分"] = count + 1 - part["排名"].astype(float)
+        part["来源"] = name
+        votes.append(part[["day", "code", "来源", "票分"]])
+    if not votes:
+        raise ValueError("合并模型没有可用的单模型名单")
+    vote = pd.concat(votes, ignore_index=True)
+    score = vote.groupby(["day", "code"]).票分.sum()
+    all_rows = sample.set_index(["day", "code"], drop=False)
+    score = score.reindex(all_rows.index, fill_value=0)
+    chosen = picks(sample, pd.Series(score.to_numpy(), index=sample.index), count)
+    tally = vote.groupby(["day", "code"]).agg(模型数=("来源", "nunique"), 合并票分=("票分", "sum"))
+    meta = chosen.set_index(["day", "code"]).join(tally).fillna({"模型数": 0, "合并票分": 0})
+    chosen["模型数"] = meta.模型数.to_numpy()
+    chosen["合并票分"] = meta.合并票分.to_numpy()
+    return chosen
+
+
+def exit_replay(rows, bars, dates, gap_low=-.03, gap_high=.03,
+                stop_loss=.03, take_profit=.04, max_hold=3):
+    """开盘区间过滤后按日线模拟固定止盈止损。止损止盈同日触及时保守按止损先成交。"""
+    if rows.empty:
+        return {"买入": 0, "净胜率%": np.nan, "净均值%": np.nan, "平均回撤%": np.nan}, pd.DataFrame()
+    day_index = pd.Series(np.arange(len(dates)), index=pd.DatetimeIndex(dates))
+    lookup = bars.set_index(["code", "date"])[["open", "high", "low", "close"]]
+    trades = []
+    for row in rows.itertuples():
+        signal_date = pd.Timestamp(row.date)
+        day = int(day_index.loc[signal_date])
+        entry_date = pd.Timestamp(dates[day + 1]) if day + 1 < len(dates) else None
+        if entry_date is None or (row.code, entry_date) not in lookup.index:
+            continue
+        entrybar = lookup.loc[(row.code, entry_date)]
+        entry = float(entrybar.open)
+        gap = entry / float(row.close) - 1
+        if not np.isfinite(entry) or entry <= 0 or not gap_low <= gap <= gap_high:
+            continue
+        stop = np.floor(entry * (1-stop_loss) * 100 + 1e-8) / 100
+        target = np.ceil(entry * (1+take_profit) * 100 - 1e-8) / 100
+        exit_price, exit_day, reason, worst = np.nan, np.nan, "", 0.
+        for offset in range(max_hold):
+            idx = day + 1 + offset
+            if idx >= len(dates):
+                break
+            d = pd.Timestamp(dates[idx])
+            if (row.code, d) not in lookup.index:
+                break
+            bar = lookup.loc[(row.code, d)]
+            op, hi, lo, cl = map(float, bar)
+            worst = min(worst, lo / entry - 1)
+            if op <= stop:
+                exit_price, exit_day, reason = op, offset + 1, "跳空止损"
+                break
+            if op >= target:
+                exit_price, exit_day, reason = op, offset + 1, "跳空止盈"
+                break
+            hit_stop, hit_target = lo <= stop, hi >= target
+            if hit_stop and hit_target:
+                exit_price, exit_day, reason = stop, offset + 1, "同日双触发按止损"
+                break
+            if hit_stop:
+                exit_price, exit_day, reason = stop, offset + 1, "止损"
+                break
+            if hit_target:
+                exit_price, exit_day, reason = target, offset + 1, "止盈"
+                break
+            if offset == max_hold - 1:
+                exit_price, exit_day, reason = cl, offset + 1, "到期收盘"
+        if np.isfinite(exit_price):
+            trades.append({"代码": row.code, "信号日": signal_date, "开盘跳空": gap,
+                           "买入价": entry, "卖出价": exit_price, "持有日": exit_day,
+                           "退出原因": reason, "最深浮亏": worst,
+                           "净收益": exit_price / entry - 1 - COST})
+    t = pd.DataFrame(trades)
+    if t.empty:
+        return {"买入": 0, "净胜率%": np.nan, "净均值%": np.nan, "平均回撤%": np.nan}, t
+    return {"买入": len(t), "净胜率%": 100*(t.净收益 > 0).mean(),
+            "净均值%": 100*t.净收益.mean(), "平均回撤%": 100*t.最深浮亏.mean()}, t
+
+
 def evaluate(f, dates, watch_count=5, qlib_dir=None):
     last = len(dates) - 1
     test = last - GAP - TEST + 1
@@ -212,6 +299,9 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
             scores = predict(train, sample, INPUTS + FACTORS, qlib_dir, GAP)
             for name, score in scores.items():
                 results[name] = picks(sample, score)
+            results[MERGED] = merge_top_lists(
+                sample, {EXTRA: results[EXTRA], **{name: results[name] for name in scores}}
+            )
         for name, rows in {POOL: sample, **results}.items():
             records.append(dict(阶段=label, 规则=name, 开始=dates[first], 结束=dates[first+size-1],
                                 **stats(rows)))
@@ -220,6 +310,16 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
         if label == "验证":
             winner = max((r for r in records if r["规则"] in RULES), key=lambda r: r["综合分"])["规则"]
     # 单独记录追加实验的前五，只用于今后的逐日跟踪，不把它作为验证期赢家。
-    live = rank_rules(f[f.day <= last-GAP], f[f.day == last], [EXTRA], count=watch_count)[EXTRA]
-    live = live.assign(规则=EXTRA)
+    live_sample = f[f.day == last]
+    live = rank_rules(f[f.day <= last-GAP], live_sample, [EXTRA], count=watch_count)[EXTRA]
+    if qlib_dir is not None:
+        from .qlib_model import predict
+        train = f[f.day < last-GAP]
+        live_scores = predict(train, live_sample, INPUTS + FACTORS, qlib_dir, GAP)
+        live_lists = {EXTRA: live}
+        live_lists.update({name: picks(live_sample, score) for name, score in live_scores.items()})
+        live = merge_top_lists(live_sample, live_lists, count=watch_count)
+        live["规则"] = MERGED
+    else:
+        live = live.assign(规则=EXTRA)
     return pd.DataFrame(records), pd.concat(history), live, winner

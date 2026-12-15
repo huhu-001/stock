@@ -42,6 +42,36 @@ def test_entry_limit_halt_and_limit_down():
     assert result.peak5 == pytest.approx(.01)
 
 
+def test_three_model_borda_merge_rewards_consensus():
+    sample = pd.DataFrame({"day": [1]*6, "code": list("abcdef"),
+                           "close": [10.]*6, "score": [6, 5, 4, 3, 2, 1]})
+    a = model.picks(sample, pd.Series([6, 5, 4, 3, 2, 1]), count=3)
+    b = model.picks(sample, pd.Series([5, 6, 4, 2, 3, 1]), count=3)
+    c = model.picks(sample, pd.Series([5, 4, 6, 3, 2, 1]), count=3)
+    merged = model.merge_top_lists(sample, {"现有推荐": a, "LightGBM": b,
+                                            "DoubleEnsemble": c}, count=3)
+    assert merged.iloc[0].code == "a"
+    assert merged.iloc[0].模型数 == 3
+    assert len(merged) == 3
+
+
+def test_exit_replay_gap_take_profit_and_conservative_double_touch():
+    dates = pd.bdate_range("2025-01-01", periods=5)
+    rows = pd.DataFrame({"code": ["A", "B"], "date": [dates[0]]*2,
+                         "close": [10., 10.]})
+    bars = pd.DataFrame([
+        ["A", dates[1], 10., 10.1, 9.9, 10.],
+        ["A", dates[2], 10., 10.5, 9.9, 10.4],
+        ["B", dates[1], 10., 10.1, 9.9, 10.],
+        ["B", dates[2], 10., 10.5, 9.6, 10.1],
+    ], columns=["code", "date", "open", "high", "low", "close"])
+    stats, trades = model.exit_replay(rows, bars, dates)
+    assert stats["买入"] == 2
+    assert trades.set_index("代码").loc["A", "退出原因"] == "止盈"
+    assert trades.set_index("代码").loc["B", "退出原因"] == "同日双触发按止损"
+    assert trades.set_index("代码").loc["B", "净收益"] < 0
+
+
 def test_walk_forward_and_feature_cutoff(monkeypatch):
     rng = np.random.default_rng(10)
     dates = pd.bdate_range("2025-01-01", periods=245)

@@ -51,11 +51,18 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
 已有环境可直接运行以下命令。新环境在 macOS 上需要先用 `brew install libomp` 安装 LightGBM 依赖，再把 `requirements-qlib.txt` 和 `requirements.txt` 装进同一个 Python 环境。
 
 ```bash
-.venv-qlib/bin/python main.py hot_predict --qlib --news
+# 交易日收盘后运行，更新行情并生成三模型合并名单
+.venv-qlib/bin/python main.py hot_predict --refresh --qlib
+
+# 可选：同时复核盘后新闻和公告
+.venv-qlib/bin/python main.py hot_predict --refresh --qlib --news
 ```
 
-- `--qlib` 通过 Qlib 的 `DatasetH` 和 `LGBModel`、`DEnsembleModel` 拟合模拟净收益。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。盘中报告增加两模型各自的当日独立前五名单，保存至 `Qlib模型观察_信号日.csv`。这些名单不自动替换原市场分组名单，历史扣费收益未优于候选池。回测明细、训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
+- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 拟合模拟净收益。脚本会把市场分组、LightGBM 和 DoubleEnsemble 的每日前五按等权名次投票，输出 `三模型合并` 前五。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。各模型独立名单保存至 `Qlib模型观察_信号日.csv`，合并名单保存至 `盘中观察_信号日.csv`。回测明细、训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
+- 盘中报告的执行回放只在次日开盘相对信号日收盘价低开不超过 3%、高开不超过 3% 时买入，超出范围不追单。实际成交价记为 `P`，止盈为 `P × 1.04`，止损为 `P × 0.97`，最多持有 3 个交易日，未触发时在第 3 个交易日收盘退出。日线无法判断同日止盈止损先后时按止损优先估计。该规则用于模拟和风险控制，不是自动下单指令。
 - `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
+
+运行完成后打开 `output/hot_predict/盘中观察_YYYYMMDD.html`。其中 `YYYYMMDD` 是最近一个有完整日线的信号日。建议在收盘后运行脚本，次日开盘只按报告中的价格带执行人工复核，不在开盘高开超过 3% 时追买。
 - 开源资源索引可用于查找因子库和研究框架。[awesome-ai-quant](https://github.com/vicfei/awesome-ai-quant) · [awesome-quant](https://github.com/thuquant/awesome-quant)
 
 ## 安装
@@ -250,8 +257,21 @@ python3 main.py factors --min-n 5    # 判定有效的最小命中数（默认 3
 - **`universe=all` 扫描慢**：第一次需要下载约 300 只股票的日线，之后走缓存。
 - **AKShare 接口变了**：`pip install -U akshare` 升级。
 
+## 最新运行方式
 
-python3 main.py tail                # 尾盘运行，出“短线五只”
-python3 main.py tail --all-models   # 同时显示各单模型的名单作参考
-python3 main.py tail --backtest     # 看上面这些回测数字
+### 三模型合并选股
 
+交易日收盘后运行以下命令。脚本会更新行情，并合并市场分组、Qlib LightGBM 和 DoubleEnsemble 三个模型的前五名单。
+
+```bash
+cd /Users/huhu/claude-workspace/stock
+.venv-qlib/bin/python main.py hot_predict --refresh --qlib
+```
+
+需要同时复核盘后新闻和公告时运行：
+
+```bash
+.venv-qlib/bin/python main.py hot_predict --refresh --qlib --news
+```
+
+报告位于 `output/hot_predict/盘中观察_YYYYMMDD.html`。次日开盘只在相对信号日收盘价低开不超过 3%、高开不超过 3% 时人工复核。实际成交价记为 `P`，止盈为 `P × 1.04`，止损为 `P × 0.97`，最多持有 3 个交易日，未触发时在第 3 个交易日收盘退出。超过开盘价格带不追单。
