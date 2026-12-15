@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
 
-from .overnight import COST, FACTORS, fit, market_prefix, select, stats
+from .overnight import COST, FACTORS, fit, market_prefix, quality, select, stats
 
 RULES = ("固定", "止盈2%", "止盈4%")
 
@@ -92,10 +92,6 @@ def evaluate(d, dates):
     return pd.DataFrame(results), pd.concat(trades), pd.concat(live), models, winner["卖点"]
 
 
-def quality(row):
-    return (row["平均净收益"] > 0, row["胜率"], row["平均净收益"], row["最差单笔"])
-
-
 def run_swing(d, dates, pool, folder, bars):
     report, trades, picks, models, rule = evaluate(d, dates)
     folder.mkdir(parents=True, exist_ok=True)
@@ -103,7 +99,7 @@ def run_swing(d, dates, pool, folder, bars):
     joblib.dump(dict(models=models, features=FACTORS, rule=rule, asof=stamp),
                 folder / f"model_{stamp}.joblib")
     picks["name"] = picks.code.map(pool)
-    daily = picks[picks.策略.str.startswith("1日")]
+    daily = picks[picks.策略 == rule].copy()
     picks = picks[["date", "code", "name", "14:30", "r1", "score", "策略"]]
     trades = trades[["date", "code", "14:30", "14:45", "策略", "score", "净收益"]]
     for prefix, table in [("report", report), ("trades", trades), ("picks", picks)]:
@@ -141,5 +137,5 @@ th{{background:#edf5ef}}a{{color:#185fa4}}strong{{color:#a14620}}</style>
                     encoding="utf-8")
     from .swing_report import write_daily
     daily_path = folder / f"尾盘精选五股_{stamp}.html"
-    write_daily(daily_path, daily, bars, dates, report)
+    write_daily(daily_path, daily, bars, dates, report, rule)
     print(daily_path)

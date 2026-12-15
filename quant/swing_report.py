@@ -26,11 +26,11 @@ def change(value):
     return f'<td class="{color}">{value:+.2%}</td>'
 
 
-def write_daily(path, daily, bars, dates, report):
-    test = report[(report.阶段 == "测试") & report.卖点.str.startswith("1日")].iloc[0]
-    valid = report[(report.阶段 == "验证") & (report.卖点 == test.卖点)
+def write_daily(path, daily, bars, dates, report, rule):
+    test = report[(report.阶段 == "测试") & (report.卖点 == rule)].iloc[0]
+    valid = report[(report.阶段 == "验证") & (report.卖点 == rule)
                    & (report.模型 == test.模型)].iloc[0]
-    target = {"1日止盈2%": .02, "1日止盈4%": .04}.get(test.卖点)
+    target = .02 if "止盈2%" in rule else .04 if "止盈4%" in rule else None
     rows = []
     for rank, (_, row) in enumerate(daily.iterrows(), 1):
         code, price = row.code, row["14:30"]
@@ -43,21 +43,25 @@ def write_daily(path, daily, bars, dates, report):
 rel="noopener noreferrer">{escape(row['name'])}</a></strong><small>{code}</small></td>
 <td>{price:.2f}</td>{change(row.r1)}{change(row.r5)}<td>{row.volume_ratio:.2f}×</td>
 <td class="zone up">{take}</td><td class="zone down">{stop}</td><td>{spark(values)}</td></tr>""")
+    cleared = valid["平均净收益"] > 0
     note = (f"止盈 +{target:.0%}，止损 −3%。表中按 14:30 价格估算，实际以成交价重算。"
             "次日起每 15 分钟检查，触发后按下一根线收盘价模拟卖出，跳空可能扩大损失。"
             if target else "本期采用固定时间退出。")
-    title = f"{dates[-1]:%m 月 %d 日} · 尾盘精选 {len(rows)} 只" if rows else "今日空仓观察"
+    if not cleared:
+        note = "验证期扣完成本后单笔均值为负，这组没有通过检验，名单只作对照。" + note
+    title = (f"{dates[-1]:%m 月 %d 日} · {rule} · {len(rows)} 只" if rows else "今日空仓观察")
     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title><style>{STYLE}</style></head><body>
 <header><b>HOT　/　A 股尾盘研究</b><span>{dates[-1]:%Y.%m.%d} 14:30</span></header>
-<h1>{title}</h1><p>14:30 选股　·　14:45 模拟买入　·　下一交易日最晚 14:30 卖出</p>
+<h1>{title}</h1><p>14:30 选股　·　14:45 模拟买入　·　规则 {escape(rule)}，由验证期选出</p>
 <table><thead><tr><th>排名</th><th>股票</th><th>14:30 价格</th><th>今日涨幅</th><th>5 日涨幅</th>
 <th>同期量比</th><th>止盈参考 / 元</th><th>止损参考 / 元</th><th>近 20 日走势</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table><aside>{note}</aside>
-<h2>{test.模型} · 近 20 个测试交易日</h2>
-<p>{dates[-23]:%m/%d} 至 {dates[-4]:%m/%d}，可结算 {test.结算} 笔，净胜率 {test.胜率:.2%}，
-平均净收益 {test.平均净收益:+.2%}。此前验证期胜率 {valid.胜率:.2%}，平均净收益 {valid.平均净收益:+.2%}。
-两期表现差异较大，历史胜率不代表个股上涨概率。</p>
+<h2>{escape(str(test.模型))} · 验证期优先</h2>
+<p>验证期胜率 {valid.胜率:.2%}，平均净收益 {valid.平均净收益:+.2%}。
+同规则测试期 {dates[-23]:%m/%d} 至 {dates[-4]:%m/%d}，可结算 {test.结算} 笔，
+净胜率 {test.胜率:.2%}，平均净收益 {test.平均净收益:+.2%}。
+测试期更高的胜率不作为选择依据，也不代表个股上涨概率。</p>
 <footer>新浪未复权行情。折线末点为当日 14:30 价格，此前为每日收盘价。量比采用近 20 日同期均量。
 模拟往返成本 0.2%，未成交记录不计胜率。仅供研究。</footer></body></html>""", encoding="utf-8")

@@ -11,6 +11,7 @@
   python3 main.py tail                                # 尾盘选股（建议每天 14:30 运行）
   python3 main.py hot                                 # 热门强势选股（全市场主板，与 tail 双轨并行）
   python3 main.py hot_predict --refresh               # 盘后更新日线、回测并预测
+  python3 main.py resonance --refresh                 # 盘后技术共振与下行风险观察
   python3 main.py tail --backtest                     # 回测两个尾盘模型（反转规则 vs ML）
   python3 main.py tail -m ml                          # 以 ML 模型为主输出
   python3 main.py tail --fast                         # 只跑三个模型，跳过扩展数据评估
@@ -765,6 +766,10 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--fast", action="store_true", help="跳过市场情绪与涨停池，仅按行情与日线精排")
     h.add_argument("--force", action="store_true", help="情绪偏冷时也输出观察名单")
 
+    rs = sub.add_parser("resonance", help="盘后技术共振、滚动回测和五股观察名单")
+    rs.add_argument("--refresh", action="store_true", help="更新主板前复权日线")
+    rs.add_argument("--asof", help="按历史交易日回放，如 20261214")
+    rs.add_argument("--orders", action="store_true", help="当日附查行业和大单主动买入占比")
     ov = sub.add_parser("overnight", help="14:30 尾盘隔夜训练、回测和观察名单")
     ov.add_argument("--refresh", action="store_true", help="更新新浪 15 分钟线")
     ov.add_argument("--swing", action="store_true", help="比较持有 1 至 3 个交易日及提前退出策略")
@@ -791,6 +796,9 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING,
                         format="%(levelname)s %(name)s: %(message)s")
     cfg = load_config(args.config)
+    if args.cmd == "resonance":
+        from quant.resonance import run
+        return run(args, cfg)
     if args.cmd == "overnight":
         from quant.overnight import run
         return run(args, cfg)

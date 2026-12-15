@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from quant.hot_predict import COST, FEATURES, evaluate, panel, picks
+from quant.hot_predict import COST, FEATURES, chosen_book, evaluate, panel, picks, prefer
 
 
 def history():
@@ -37,6 +37,8 @@ def test_holdout_isolation():
     report, details, live = evaluate(data, dates)
     assert len(live) == 10
     assert details.groupby("目标").size().eq(200).all()
+    tested = report[(report.阶段 == "测试") & (report.目标 == "强势")]
+    assert set(tested.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨"}
     assert details.day.max() == len(dates) - 3
     assert live.net.isna().all()
     data.loc[data.day >= details.day.min(), ["net", "next_return"]] = .08
@@ -45,8 +47,80 @@ def test_holdout_isolation():
     pd.testing.assert_frame_equal(details[["code", "模型"]], signals[["code", "模型"]])
 
 
+def test_book_follows_validation_average_net():
+    report = pd.DataFrame([
+        {"阶段": "验证", "目标": "强势", "模型": "逻辑回归", "平均净收益%": 1.05, "净胜率%": 47.9},
+        {"阶段": "验证", "目标": "强势", "模型": "放量波动", "平均净收益%": 1.09, "净胜率%": 52.0},
+        {"阶段": "验证", "目标": "盈利", "模型": "逻辑回归", "平均净收益%": -0.78, "净胜率%": 41.7},
+        {"阶段": "测试", "目标": "强势", "模型": "逻辑回归", "平均净收益%": 1.62, "净胜率%": 51.0},
+        {"阶段": "测试", "目标": "强势", "模型": "放量波动", "平均净收益%": 1.02, "净胜率%": 48.5},
+        {"阶段": "测试", "目标": "盈利", "模型": "逻辑回归", "平均净收益%": 1.77, "净胜率%": 51.1},
+    ])
+    book = chosen_book(report)
+    assert (book.目标, book.模型) == ("强势", "放量波动")
+
+
+def test_prefer_average_net_over_rare_hits():
+    chase = {"平均净收益%": -1.12, "净胜率%": 40.1, "涨超5%占比": 11.0}
+    logit = {"平均净收益%": -0.81, "净胜率%": 42.7, "涨超5%占比": 10.0}
+    assert prefer(logit) > prefer(chase)
+
+
+def test_limit_day_excluded():
+    bars = history()
+    code = bars.code.iloc[0]
+    part = bars[bars.code == code]
+    prev, idx = part.index[79], part.index[80]
+    day = bars.loc[idx, "date"]
+    bars.loc[idx, "close"] = bars.loc[prev, "close"] * 1.10
+    data, _ = panel(bars)
+    assert not ((data.code == code) & (data.date == day)).any()
+
+
 def test_ranking_per_day():
     data, _ = panel(history())
     top = picks(data, data.r1)
     assert top.groupby("day").size().eq(5).all()
     assert top.groupby("day").r1.apply(lambda r: r.is_monotonic_decreasing).all()
+
+
+def test_limit_loss_counted_in_model_selection():
+    from quant.hot_predict import metrics
+    bars = history()
+    bars.loc[82, "close"] = bars.close[81] * .9
+    data, _ = panel(bars)
+    trade = data.loc[[80]]
+    assert trade.net.isna().all()
+    stats = metrics(trade)
+    assert stats["收盘近跌停"] == 1
+    assert stats["可估值"] == 1
+    assert stats["平均净收益%"] == pytest.approx(100 * (bars.close[82] / bars.open[81] - 1 - COST))
+
+
+def test_strength_replay_does_not_use_future_prices():
+    from quant.hot_predict import compare_strength, continuation
+    data, dates = panel(history())
+    start = len(dates) - 63
+    before = continuation(data, start, start + 2)
+    assert len(before) and before.r1.gt(0).all()
+    data.loc[data.day >= start - 1, "next_return"] = .1
+    after = continuation(data, start, start + 2)
+    pd.testing.assert_frame_equal(before[["code", "score"]], after[["code", "score"]])
+    summary, trades = compare_strength(data, dates)
+    assert trades[trades.阶段 == "近段"].day.max() == len(dates) - 4
+    assert summary[summary.阶段 == "昨日回放"]["平均净收益%"].isna().all()
+    assert trades.groupby(["day", "模型"]).size().le(5).all()
+
+
+def test_observation_list_can_veto_but_not_reselect():
+    from quant.hot_predict import observation_list
+    report = pd.DataFrame(dict(阶段=["验证", "验证", "测试", "测试"], 目标="强势",
+                               模型=["放量波动", "追涨"] * 2, 买后缺估值=0))
+    report["平均净收益%"] = [1., .5, -.5, 2.]
+    report["净胜率%"] = 50.
+    live = pd.DataFrame(dict(目标=["强势", "强势"], 模型=["放量波动", "追涨"], 排名=[1, 1]))
+    assert observation_list(report, live).empty
+    report.loc[2, "平均净收益%"] = .1
+    assert observation_list(report, live).模型.tolist() == ["放量波动"]
+    report.loc[2, "买后缺估值"] = 1
+    assert observation_list(report, live).empty

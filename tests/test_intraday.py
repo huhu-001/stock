@@ -1,0 +1,80 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from quant import intraday as model
+from quant.hot_predict import COST, panel
+
+
+def example():
+    dates = pd.bdate_range("2025-01-01", periods=7)
+    bars = pd.DataFrame(dict(code="001201", date=dates, open=10., close=10.,
+                             low=9.9, high=10.1, volume=100))
+    f = pd.DataFrame(dict(code=["001201"], day=[0], cap=[10.2]))
+    return f, bars, dates
+
+
+def test_buy_peak_is_not_a_sale_and_touch_is_not_a_fill():
+    f, bars, dates = example()
+    bars.loc[1, "high"] = 11
+    bars.loc[2, "high"] = 10.20
+    bars.loc[3, ["open", "high", "low"]] = [10.3, 10.4, 9.3]
+    path = model.paths(f, bars, dates)
+    row = path.iloc[0]
+    assert row.buy_peak == pytest.approx(.10)
+    assert row.peak1 == pytest.approx(.02)
+    assert row.exit_day == 2 and row.exit_price == pytest.approx(10.30)
+    assert row.pnl == pytest.approx(.03-COST)
+    assert row.draw == pytest.approx(-.01)
+    assert model.stats(path)["次日达2%"] == 100
+
+
+def test_entry_limit_halt_and_limit_down():
+    f, bars, dates = example()
+    bars.loc[1, ["open", "high"]] = [10.2, 10.4]
+    assert model.paths(f.copy(), bars, dates).entry.isna().all()
+    bars.loc[1, "open"] = 10
+    halted = model.paths(f.copy(), bars.drop(2), dates)
+    assert halted.peak1.isna().all() and model.stats(halted)["未估值"] == 1
+    bars.loc[6, ["low", "close"]] = 9
+    result = model.paths(f.copy(), bars, dates).iloc[0]
+    assert result.blocked and result.pnl == pytest.approx(-.1-COST)
+    assert result.peak5 == pytest.approx(.01)
+
+
+def test_walk_forward_and_feature_cutoff(monkeypatch):
+    rng = np.random.default_rng(10)
+    dates = pd.bdate_range("2025-01-01", periods=245)
+    frames = []
+    for i in range(12):
+        c = 20 * (1+rng.uniform(-.02, .02, len(dates))).cumprod()
+        frames.append(pd.DataFrame(dict(code=str(i), date=dates, open=c*.995, low=c*.98, high=c*1.02,
+                                        close=c, volume=rng.integers(1000, 2000, len(c)), amount=2e8)))
+    bars = pd.concat(frames, ignore_index=True)
+
+    def build(x):
+        base, d = panel(x)
+        return model.prepare(x, base, d)
+
+    full = build(bars)
+    partial = build(bars[bars.date <= dates[200]])
+    cols = model.INPUTS + model.FACTORS + ["code", "date", "breadth", "cap"]
+    pd.testing.assert_frame_equal(full[full.day <= 200][cols].reset_index(drop=True),
+                                  partial[cols].reset_index(drop=True))
+    rank = model.rank_rules
+
+    def check(train, sample, rules):
+        assert train.day.max()+model.GAP <= sample.day.min()
+        return rank(train, sample, rules)
+
+    monkeypatch.setattr(model, "rank_rules", check)
+    report, history, live, winner = model.evaluate(full, dates)
+    assert winner in model.RULES and live.规则.eq(model.EXTRA).all()
+    assert len(live) == 5 and live.pnl.isna().all()
+    assert history.groupby(["day", "规则"]).size().max() == 5
+    test = report[report.阶段 == "测试"]
+    assert set(test.规则) == set(model.RULES + [model.POOL, model.EXTRA])
+    full.loc[full.date >= test.开始.iloc[0], ["utility", "hit"]] = 0.
+    _, changed, _, other = model.evaluate(full, dates)
+    assert winner == other
+    pd.testing.assert_frame_equal(history[["规则", "date", "code"]], changed[["规则", "date", "code"]])

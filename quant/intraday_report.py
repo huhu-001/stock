@@ -1,0 +1,102 @@
+"""同一份盘后行情的盘中机会、持仓风险及逐笔回放。"""
+from html import escape
+
+
+from .data import market_prefix
+from .intraday import EXTRA, POOL, evaluate, prepare
+from .swing_report import spark
+
+
+def comparison(summary, winner, phase):
+    rows = []
+    for _, r in summary[summary.阶段 == phase].iterrows():
+        label = r.规则 + (" · 原选" if r.规则 == winner else " · 追加" if r.规则 == EXTRA else "")
+        values = "".join(f"<td>{r[field]:.1f}%</td>" for field in
+                         ("当日达2%", "次日达2%", "三日达2%", "五日达2%", "浮亏达5%占比", "模拟净胜率%"))
+        rows.append(f"<tr><td>{label}</td><td>{r.开盘成交}</td>{values}<td>{r['单笔净均值%']:+.2f}%</td></tr>")
+    return f"""<section><table><thead><tr><th>规则</th><th>模拟买入</th><th>当日达 2%</th><th>次日达 2%</th>
+<th>三日内达 2%</th><th>五日内达 2%</th><th>浮亏达 5%</th><th>净胜率</th><th>单笔净均值</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></section>"""
+
+
+def write_page(path, summary, live, winner, bars, dates, legacy):
+    test = summary[summary.阶段 == "测试"].set_index("规则")
+    valid = summary[summary.阶段 == "验证"].iloc[0]
+    chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
+    cards = []
+    for _, r in live.iterrows():
+        url = f"https://quote.eastmoney.com/{market_prefix(r.code)}{r.code}.html"
+        series = bars[bars.code == r.code].sort_values("date").close.tail(20)
+        cards.append(f"""<tr><td><a href="{url}" target="_blank" rel="noopener">{escape(r['name'])}</a>
+<small>{r.code}</small></td><td>{r.close:.2f}</td><td>{r.r1:+.2%}</td><td>{r.r5:+.2%}</td>
+<td>{r.volume_ratio:.2f}</td><td>&lt; {r.cap:.2f}</td><td>{spark(list(series))}</td></tr>""")
+    matrix = []
+    for label, period, count in [("买入日 · 不可卖", "当日", "开盘成交"), ("首个可卖日", "次日", "次日有效"),
+                                 ("前 3 个可卖日", "三日", "三日有效"), ("前 5 个可卖日", "五日", "完整路径")]:
+        cols = [period + x for x in ("高于买价%", "达1%", "达2%")]
+        vals = "".join(f"<td>{study[c]:.2f}%</td>" for c in cols)
+        matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
+    stamp = dates[-1].strftime("%Y%m%d")
+    path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>盘中观察 · {dates[-1]:%Y-%m-%d}</title>
+<style>
+body{{font:15px/1.65 system-ui,sans-serif;color:#173334;max-width:1080px;margin:auto;padding:28px 4%;
+font-variant-numeric:tabular-nums}}header{{display:flex;justify-content:space-between;border-bottom:3px solid #13685e;
+padding-bottom:12px;color:#126157}}a{{color:#185a92;text-underline-offset:4px}}h1{{font-size:25px;margin:24px 0 4px}}
+h2{{font-size:19px;margin:24px 0 6px}}aside{{padding:12px 16px;background:#fff4df;border-left:4px solid #bf742a}}
+p,footer,small{{color:#506468}}small{{display:block}}section{{overflow:auto}}table{{width:100%;border-collapse:collapse;
+white-space:nowrap}}td,th{{padding:9px 12px;border-bottom:1px solid #dfebe7;text-align:right}}td:first-child,th:first-child{{text-align:left}}
+th{{background:#edf5f3;font-size:13px}}svg{{vertical-align:middle}}summary{{cursor:pointer;color:#176453}}
+details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-top:14px;font-size:13px}}
+</style></head><body>
+<header><strong>HOT　/　沪深主板</strong><span>{dates[-1]:%Y.%m.%d} 收盘</span></header>
+<h1>盘中上涨机会 · 仅作模拟跟踪</h1>
+<aside>原先选出的「{winner}」在测试期单笔净均值 {chosen['单笔净均值%']:+.2f}%，同期候选池 {pool['单笔净均值%']:+.2f}%。
+下表「市场分组」是看过首轮结果后增加的实验，单笔净均值 {study['单笔净均值%']:+.2f}%，尚未独立验证。</aside>
+<h2>下个交易日 · 市场分组实验前五</h2>
+<p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。观察条件在收盘后固定。仅在次日开盘严格低于上限时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
+<section><table><thead><tr><th>观察股</th><th>收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘条件 / 元</th><th>近 20 日</th></tr></thead>
+<tbody>{''.join(cards)}</tbody></table></section>
+<h2>盘中最高价相对买入价涨了多少</h2>
+<p>测试信号日 {study.开始:%Y-%m-%d} 至 {study.结束:%Y-%m-%d}。市场分组共 {study.信号} 个信号，模拟买入 {study.开盘成交} 笔。
+各期限按该段行情完整的笔数计算。三日、五日统计从首个可卖日起累计，排除买入日。</p>
+<section><table><thead><tr><th>观察时段</th><th>有效笔数</th><th>高于买入价</th><th>达到 1%</th><th>达到 2%</th>
+<th>同期候选池达 2%</th></tr></thead><tbody>{''.join(matrix)}</tbody></table></section>
+<p>模拟持仓平均最深浮亏 {study['平均最深浮亏%']:.2f}%，最差单笔 {study['最差单笔%']:.2f}%。有 {study.近跌停} 笔到期近跌停按收盘估值，
+{study.未估值} 笔缺失估值未计入净收益。未卖出前可能先出现大幅回撤。</p>
+<h2>测试期 · 60 个信号日</h2>
+{comparison(summary, winner, "测试")}
+<details><summary>验证期 · {valid.开始:%Y-%m-%d} 至 {valid.结束:%Y-%m-%d}，40 个信号日</summary>
+{comparison(summary, winner, "验证")}</details>
+<details open><summary>模拟成交和选模方法</summary>
+<p>上限为信号收盘价的 102%，向下取整至分。盘中达到某个涨幅仅记事件。另做卖出模拟，从买入后首个交易日起挂买价上方 2% 的限价，向上取整至分。
+日内最高严格超过限价才按限价与开盘价中较高者成交，未成交则第 5 个可卖日收盘估值。扣往返成本 0.2%。
+若无法判断日内高低顺序，按先到低点估计浮亏。日线无法确保实际成交。</p>
+<p>首轮五种规则只按验证期综合分选一项。综合分奖励在 1、3、5 个可卖日内涨到 1% 和 2%，扣除深度浮亏惩罚，计入模拟净收益。
+市场分组另用 23 个量价因子，按上涨家数占比匹配历史权重。参照
+<a href="https://github.com/microsoft/qlib/blob/main/qlib/contrib/data/loader.py">Qlib Alpha158</a> 的公开公式，未使用大模型或新闻。
+使用当前主板股票池与前复权日线，有幸存者偏差。信号可重叠，未模拟资金占用。</p></details>
+<footer><a href="盘中对比_{stamp}.csv">全部统计</a>　<a href="盘中明细_{stamp}.csv">逐笔回放</a>　
+<a href="盘中观察_{stamp}.csv">观察名单</a>　<a href="{escape(legacy.name)}">原收盘模型报告</a></footer></body></html>""", encoding="utf-8")
+
+
+def publish(out, bars, base, dates, legacy):
+    summary, history, live, winner = evaluate(prepare(bars, base, dates), dates)
+    stamp = dates[-1].strftime("%Y%m%d")
+    keys = dict(date="信号日", code="代码", name="名称", close="收盘", r1="涨幅", r5="五日涨幅",
+                volume_ratio="量比", cap="开盘上限不含", breadth="五日市场上涨占比")
+    future = dict(entry="模拟买价", target="模拟目标", buy_peak="当日最高涨幅", peak1="次日最高涨幅",
+                  peak3="三日最高涨幅", peak5="五日最高涨幅", exit_day="第几个可卖日",
+                  exit_price="退出估值", draw="最深浮亏", blocked="近跌停", pnl="净收益")
+    cols = ["规则", "排名", *keys]
+    files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
+             "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
+    for name, frame in files.items():
+        frame.to_csv(out / f"{name}_{stamp}.csv", encoding="utf-8-sig", index=False)
+    page = out / f"盘中观察_{stamp}.html"
+    write_page(page, summary, live, winner, bars, dates, legacy)
+    test = summary[(summary.阶段 == "测试") & (summary.规则 == EXTRA)].iloc[0]
+    print(f"盘中观察 · 追加实验，首个可卖日曾涨 2% 占 {test['次日达2%']:.1f}%，"
+          f"模拟单笔净均值 {test['单笔净均值%']:+.2f}%，仅供跟踪。")
+    print(page)
+    return page

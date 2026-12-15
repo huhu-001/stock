@@ -128,6 +128,11 @@ def stats(rows, time):
                 平均净收益=net.mean(), 最差单笔=net.min())
 
 
+def quality(row):
+    """先要平均净收益为正，再比胜率。胜率更高但期望为负的卖点不采用。"""
+    return (row["平均净收益"] > 0, row["胜率"], row["平均净收益"], row["最差单笔"])
+
+
 def evaluate(d, dates):
     end = len(dates) - 1
     if end < 100 or d.empty or d.idx.max() != end:
@@ -141,7 +146,7 @@ def evaluate(d, dates):
     eligible = [v for v in results if v["结算"] >= 30]
     if not eligible:
         raise SystemExit("验证期可结算信号不足 30 条")
-    time = max(eligible, key=lambda v: (v["胜率"], v["平均净收益"]))["卖点"]
+    time = max(eligible, key=quality)["卖点"]
     held = select(fit(d[d.idx < end - 21], time), test)
     results.extend([stats(held, time), stats(test[test.breadth >= .25], time)])
     report = pd.DataFrame(results, index=["验证"] * len(EXITS) + ["测试", "同期候选"])
@@ -219,6 +224,6 @@ strong{{color:#a14620}}</style><h1>{dates[-1]:%Y-%m-%d} · 尾盘隔夜观察</h
 <strong>{msg}</strong><section><table><tr><th>股票</th><th>14:30 价格</th><th>涨幅</th>
 <th>同期量比</th><th>模型分</th></tr>{''.join(rows) or '<tr><td>空仓观察</td></tr>'}</table></section>
 <h2>样本外信号日 {dates[-21]:%m/%d} 至 {dates[-2]:%m/%d}</h2><section>{table}</section>
-<p>模型分只用于排序。验证期按净胜率选择卖点，测试期固定模型。上涨占比低于 25% 时空仓。
+<p>模型分只用于排序。验证期先保留平均净收益为正的卖点，再按胜率选择，测试期固定该卖点。上涨占比低于 25% 时空仓。
 按 15 分钟收盘价模拟，扣除往返 {COST:.2%}。缺失行情和近涨停买入、近跌停卖出不计入结算，可能高估收益。
 当前成分股存在幸存者偏差，新浪未复权数据受除权影响。仅供研究。</p></html>""", encoding="utf-8")

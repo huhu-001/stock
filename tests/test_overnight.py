@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from quant.overnight import COST, FACTORS, panel, select, fit
+from quant.overnight import COST, FACTORS, panel, select, fit, quality
 
 
 def bars():
@@ -12,6 +12,12 @@ def bars():
     c = np.random.default_rng(123).uniform(9.8, 10.2, len(stamps))
     return pd.DataFrame(dict(day=stamps, code="000001", open=c, high=c+.1,
                              low=c-.1, close=c, volume=2000000))
+
+
+def test_exit_prefers_positive_expectancy():
+    early = {"胜率": 0.49, "平均净收益": -0.0006, "最差单笔": -0.08}
+    later = {"胜率": 0.47, "平均净收益": 0.005, "最差单笔": -0.09}
+    assert quality(later) > quality(early)
 
 
 def test_signal_cutoff_and_execution():
