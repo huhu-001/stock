@@ -1,4 +1,4 @@
-"""Qlib 对接本地盘后数据。训练标签使用同一套 T+1 模拟净收益。"""
+"""Qlib 方向模型。训练目标为下一交易日收盘高于信号日收盘。"""
 import numpy as np
 import pandas as pd
 
@@ -13,10 +13,10 @@ PARAMS = dict(learning_rate=.04, num_leaves=15, min_data_in_leaf=300, lambda_l2=
 
 
 def split_history(train, sample, gap):
-    """只用预测前已完全结算的历史，内部验证前也留出完整持有期。"""
+    """只用预测前已走出下一交易日收盘的历史。"""
     if sample.empty or train.empty or train.day.max() + gap >= sample.day.min():
         raise ValueError("Qlib 训练与预测之间需要完整的持有期隔离")
-    settled = train.dropna(subset=["pnl"])
+    settled = train.dropna(subset=["next_up"])
     days = np.sort(settled.day.unique())
     if len(days) <= VALID_DAYS:
         raise ValueError("Qlib 内部验证历史不足")
@@ -28,15 +28,33 @@ def split_history(train, sample, gap):
     return fit, valid
 
 
-def rank_live(sample, scores):
-    """保留每个模型各自的截面前十，并附可解释的风险标签。"""
-    from .hot_predict import picks, risk_label
+def rank_live(sample, scores, count=10):
+    """按模型分数取每日前十。不要求当天收涨，也不使用 0.5 绝对分数线。"""
+    from .hot_predict import risk_label
     frames = []
     for name, score in scores.items():
-        top = picks(sample, score, count=10).assign(模型=name)
+        top = picks(sample, score, count=count)
+        if top.empty:
+            continue
+        top["模型"] = name
+        top["预测排序分"] = top["score"]
         top["风险"] = [risk_label(row, sample) for _, row in top.iterrows()]
         frames.append(top)
-    return pd.concat(frames, ignore_index=True)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def beats_pool(report):
+    """两个模型在验证和测试里，前五收盘上涨率都要高于全体。"""
+    if report is None or len(report) == 0:
+        return False
+    needed = {("验证", QLIB_MODEL), ("验证", DOUBLE), ("测试", QLIB_MODEL), ("测试", DOUBLE)}
+    found = set()
+    for _, row in report.iterrows():
+        found.add((row["阶段"], row["模型"]))
+        selected, base = row["入选收盘上涨%"], row["全体收盘上涨%"]
+        if not (np.isfinite(selected) and np.isfinite(base) and selected > base):
+            return False
+    return needed <= found
 
 
 def predict(train, sample, factors, experiment_dir, gap):
@@ -59,12 +77,12 @@ def predict(train, sample, factors, experiment_dir, gap):
         features = rows[factors].copy()
         features.index = pd.MultiIndex.from_frame(rows[["date", "code"]],
                                                   names=["datetime", "instrument"])
-        targets = pd.DataFrame({"net_return": labels}, index=features.index)
+        targets = pd.DataFrame({"next_close_up": labels}, index=features.index)
         return pd.concat({"feature": features, "label": targets}, axis=1)
 
     if not C.registered:
         qlib.init()
-    frame = pd.concat([panel(fit, fit.pnl.to_numpy()), panel(valid, valid.pnl.to_numpy()),
+    frame = pd.concat([panel(fit, fit.next_up.to_numpy()), panel(valid, valid.next_up.to_numpy()),
                        panel(sample, np.nan)]).sort_index()
     dataset = DatasetH(DataHandlerLP.from_df(frame), segments={
         "train": (fit.date.min(), fit.date.max()),
@@ -72,7 +90,9 @@ def predict(train, sample, factors, experiment_dir, gap):
         "test": (sample.date.min(), sample.date.max()),
     })
     models = {
-        QLIB_MODEL: LGBModel(loss="mse", num_boost_round=80, early_stopping_rounds=0, **PARAMS),
+        QLIB_MODEL: LGBModel(loss="binary", num_boost_round=80, early_stopping_rounds=0, **PARAMS),
+        # Qlib 0.9.7 DoubleEnsemble 的误差曲线只实现 MSE。
+        # 对 0/1 事件标签做 MSE 回归，输出仍表示上涨事件分数。
         DOUBLE: StableEnsemble(loss="mse", num_models=3, epochs=80, decay=1.,
                                enable_sr=True, enable_fs=True, **PARAMS),
     }
@@ -85,7 +105,8 @@ def predict(train, sample, factors, experiment_dir, gap):
             R.log_params(model=name, train_end=str(fit.date.max().date()),
                          valid_start=str(valid.date.min().date()), valid_end=str(valid.date.max().date()),
                          predict_start=str(sample.date.min().date()), predict_end=str(sample.date.max().date()),
-                         target="net_return", seed=SEED, submodels=getattr(model, "num_models", 1))
+                         target="next_close_above_signal_close", seed=SEED,
+                         submodels=getattr(model, "num_models", 1))
             if name == DOUBLE:
                 # 上游特征置换与采样使用 NumPy 全局随机数。
                 state = np.random.get_state()

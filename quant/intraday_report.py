@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from .data import market_prefix
-from .intraday import (EXTRA, FACTORS, GAP, INPUTS, MERGED, POOL, evaluate,
+from .intraday import (EXTRA, GAP, MERGED, POOL, QLIB_FEATURES, evaluate,
                        exit_replay, prepare)
 from .swing_report import spark
 
@@ -40,9 +40,11 @@ def comparison(summary, winner, phase):
 <tbody>{''.join(rows)}</tbody></table></section>"""
 
 
-def model_watch_table(model_live, bars):
-    if model_live is None or model_live.empty:
+def model_watch_table(model_live, bars, direction_report=None):
+    if model_live is None:
         return ""
+    if model_live.empty:
+        return """<h2>Qlib 收盘上涨模型</h2><p>验证或测试的前五收盘上涨率没有高于全体，名单保持空白。</p>"""
     merged = []
     for code, frame in model_live.groupby("code", sort=False):
         row = frame.sort_values("排名").iloc[0].copy()
@@ -60,8 +62,17 @@ def model_watch_table(model_live, bars):
 <td><a href="{url}" target="_blank" rel="noopener">{escape(row['name'])}</a><small>{row.code}</small></td>
 <td>{row.close:.2f}</td><td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td>
 <td>{row['合并分']}</td><td>{row.风险}</td><td>{spark(list(series))}</td></tr>""")
-    return f"""<h2>Qlib 模型合并前十</h2><p>LightGBM 与 DoubleEnsemble 按前十名次积分合并。
-Qlib 两个模型没有单独计算留出测试净胜率，因此不显示胜率。名单仅用于核对模型排序。</p>
+    test_rows = (direction_report[direction_report.阶段 == "测试"]
+                 if direction_report is not None and not direction_report.empty else pd.DataFrame())
+    evidence = "测试期没有可对照的收盘结果。"
+    if not test_rows.empty and "入选收盘上涨%" in test_rows:
+        values = [f"{r.模型}前五收盘上涨 {r['入选收盘上涨%']:.1f}%，全体 {r['全体收盘上涨%']:.1f}%"
+                  for _, r in test_rows.iterrows() if pd.notna(r["入选收盘上涨%"])]
+        evidence = "；".join(values) if values else evidence
+    return f"""<h2>Qlib 收盘上涨模型</h2><p>LightGBM 与 DoubleEnsemble 按分数合并，不要求当天收涨，也不使用 0.5 分数线。
+预测目标是下一交易日收盘高于信号日收盘。两个模型在验证和测试都高于全体时才列出股票。
+输入包含近 1/3/5/20 日涨幅、当日量比、日内收盘位置、跳空、20 日高点突破、成交额、相对市场涨幅、MA5/MA20、近 5 日量比和市场上涨家数。
+测试期 {evidence}。这是前五名的历史收盘上涨比例，不是单只股票的上涨概率。</p>
 <section><table><thead><tr><th>排名</th><th>支持模型</th><th>模型数</th><th>股票</th><th>收盘</th><th>今日涨幅</th>
 <th>量比</th><th>合并分</th><th>风险</th><th>近 20 日</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></section>"""
@@ -96,7 +107,7 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
     stamp = dates[-1].strftime("%Y%m%d")
     extra = news_block(reviewed, stamp) if reviewed else ""
-    model_tables = model_watch_table(model_live, bars)
+    model_tables = model_watch_table(model_live, bars, ex.get("Qlib收盘上涨回测"))
     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
     if MERGED in set(live.get("规则", [])):
         heading = "三模型合并前五"
@@ -166,8 +177,10 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", 
     summary, history, live, winner = evaluate(prepared, dates,
                                              watch_count=10 if news else 5,
                                              qlib_dir=out / "qlib_runs" if use_qlib else None)
+    direction_report = history.attrs.get("qlib_direction", pd.DataFrame())
     execution, strategy_trades = {}, {}
     if use_qlib:
+        execution["Qlib收盘上涨回测"] = direction_report
         for phase in ("验证", "测试"):
             selected = history[(history.阶段 == phase) & (history.规则 == MERGED)]
             execution[phase], strategy_trades[phase] = exit_replay(selected, bars, dates)
@@ -177,8 +190,9 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", 
         last = len(dates) - 1
         train = prepared[prepared.day < last-GAP]
         sample = prepared[prepared.day == last]
-        scores = predict(train, sample, INPUTS + FACTORS, out / "qlib_runs", GAP)
-        model_live = rank_live(sample, scores)
+        scores = predict(train, sample, QLIB_FEATURES, out / "qlib_runs", GAP)
+        from .qlib_model import beats_pool
+        model_live = rank_live(sample, scores) if beats_pool(direction_report) else pd.DataFrame()
     reviewed = None
     if news:
         from .news import review_live
@@ -196,14 +210,20 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", 
     files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
              "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
     if model_live is not None:
-        model_cols = ["模型", "排名", *keys, "score", "风险"]
-        files["Qlib模型观察"] = model_live[model_cols].rename(
-            columns={**keys, "score": "预测排序分"})
+        model_cols = ["模型", "排名", *keys, "预测排序分", "风险"]
+        files["Qlib模型观察"] = (model_live[model_cols].rename(columns=keys)
+                               if not model_live.empty else pd.DataFrame(columns=[
+                                   "模型", "排名", "信号日", "代码", "名称", "收盘", "涨幅",
+                                   "五日涨幅", "量比", "开盘上限不含", "五日市场上涨占比",
+                                   "预测排序分", "风险"]))
     if execution:
         files["合并模型执行回测"] = pd.DataFrame([
             {"阶段": phase, "规则": "开盘跳空[-3%,+3%] / 止盈4% / 止损3% / 最多3日", **metrics}
             for phase, metrics in execution.items()
+            if phase in ("验证", "测试")
         ])
+        if isinstance(direction_report, pd.DataFrame) and not direction_report.empty:
+            files["Qlib收盘上涨回测"] = direction_report
         trades = pd.concat([t.assign(阶段=phase) for phase, t in strategy_trades.items()
                             if not t.empty], ignore_index=True) if any(
                                 not t.empty for t in strategy_trades.values()) else pd.DataFrame()

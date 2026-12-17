@@ -52,6 +52,22 @@ def test_entry_limit_halt_and_limit_down():
     assert result.peak5 == pytest.approx(.01)
 
 
+def test_qlib_label_uses_only_the_next_close():
+    # 第二天收盘没高于信号价时，第三天大涨也不改标签。
+    closes = np.array([[99.0, 110.0]])
+    assert model.next_close_up(closes, [100]).tolist() == [0.]
+    closes[0, 0] = 100.1
+    assert model.next_close_up(closes, [100]).tolist() == [1.]
+    assert np.isnan(model.next_close_up([[np.nan, 110.0]], [100])[0])
+
+
+def test_qlib_inputs_use_explicit_volume_and_trend_fields():
+    assert "volume_ratio" in model.QLIB_FEATURES
+    assert "volume5" in model.QLIB_FEATURES
+    assert "volatility" not in model.QLIB_FEATURES
+    assert "breadth" in model.QLIB_FEATURES
+
+
 def test_three_model_borda_merge_rewards_consensus():
     sample = pd.DataFrame({"day": [1]*6, "code": list("abcdef"),
                            "close": [10.]*6, "score": [6, 5, 4, 3, 2, 1]})

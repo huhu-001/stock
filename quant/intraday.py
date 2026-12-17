@@ -11,6 +11,11 @@ VALID, TEST = 40, 60
 MIN_HISTORY = 60 + 2*GAP + VALID + TEST
 INPUTS = FEATURES + ["distance", "range5", "range20", "rebound", "upper", "activity",
                      "run", "ma_gap", "volume5", "price_log", "prior_pop", "momentum"]
+# Qlib 两个分类/集成模型只使用可直接解释的方向、量能、位置和市场强弱字段。
+# 不把 20 日波动率或一篮子宽泛 K 线形态混进上涨目标。
+QLIB_FEATURES = ["r1", "r3", "r5", "r20", "volume_ratio", "position", "gap",
+                 "breakout", "liquidity", "relative", "ma_gap", "volume5",
+                 "momentum", "breadth"]
 RULES = ["近期振幅", "缩量回踩", "低位回升", "盘中触达", "回撤约束"]
 POOL = "全部候选"
 EXTRA = "市场分组"
@@ -92,6 +97,10 @@ def paths(f, bars, dates):
         q[~ok] = np.nan
         future.append(q)
     op, high, low, close, _ = np.stack(future, axis=1).transpose(2, 0, 1)
+    signal_loc = idx.get_indexer(pd.MultiIndex.from_arrays([f.code, f.day]))
+    signal_close = quote[signal_loc, 3]
+    # 标签只用下一交易日收盘，后面几天的高低价不改这个标签。
+    f["next_up"] = next_close_up(close, signal_close)
     price = op[:, 0]
     fill = price < f.cap.to_numpy()
     f["entry"] = np.where(fill, price, np.nan)
@@ -127,6 +136,17 @@ def paths(f, bars, dates):
     f["hit"] = hit.where(f.peak5.notna())
     f["utility"] = f.hit - .25 * (f.draw <= -.05 + 1e-9) + 2 * f.pnl.clip(-.10, .10)
     return f
+
+
+def next_close_up(future_close, signal_close):
+    """下一交易日收盘是否高于信号日收盘。只看第一列，随后交易日不计入。"""
+    future_close = np.asarray(future_close, dtype=float)
+    nxt = future_close[:, 0] if future_close.ndim == 2 else future_close
+    signal_close = np.asarray(signal_close, dtype=float)
+    complete = np.isfinite(nxt) & np.isfinite(signal_close) & (signal_close > 0)
+    result = np.full(len(signal_close), np.nan)
+    result[complete] = (nxt[complete] > signal_close[complete]).astype(float)
+    return result
 
 
 def by_market(train, sample):
@@ -287,20 +307,31 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
     valid = test - GAP - VALID
     if f.empty or valid - GAP - f.day.min() < 60:
         raise SystemExit("盘中回放历史不足，请补充至少 240 个交易日日线")
-    records, history = [], []
+    records, history, qlib_direction = [], [], []
     for label, first, size in [("验证", valid, VALID), ("测试", test, TEST)]:
         train = f[f.day < first - GAP]
         sample = f[f.day.between(first, first + size - 1)]
         if sample.day.nunique() != size:
             raise SystemExit("盘中回放期间缺少交易日")
         results = rank_rules(train, sample, [*RULES, EXTRA])
+        qlib_lists, qlib_vote_lists = {}, {}
         if qlib_dir is not None:
             from .qlib_model import predict
-            scores = predict(train, sample, INPUTS + FACTORS, qlib_dir, GAP)
+            scores = predict(train, sample, QLIB_FEATURES, qlib_dir, GAP)
             for name, score in scores.items():
-                results[name] = picks(sample, score)
+                ranked = picks(sample, score, count=5)
+                qlib_vote_lists[name] = ranked
+                known = ranked[ranked.next_up.notna()]
+                pool = sample[sample.next_up.notna()]
+                qlib_direction.append({
+                    "阶段": label, "模型": name, "入选": len(known),
+                    "入选收盘上涨%": 100 * known.next_up.mean() if len(known) else np.nan,
+                    "全体收盘上涨%": 100 * pool.next_up.mean() if len(pool) else np.nan,
+                })
+                if not ranked.empty:
+                    history.append(ranked.assign(阶段=label, 规则=name))
             results[MERGED] = merge_top_lists(
-                sample, {EXTRA: results[EXTRA], **{name: results[name] for name in scores}}
+                sample, {EXTRA: results[EXTRA], **qlib_vote_lists}
             )
         for name, rows in {POOL: sample, **results}.items():
             records.append(dict(阶段=label, 规则=name, 开始=dates[first], 结束=dates[first+size-1],
@@ -315,11 +346,14 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
     if qlib_dir is not None:
         from .qlib_model import predict
         train = f[f.day < last-GAP]
-        live_scores = predict(train, live_sample, INPUTS + FACTORS, qlib_dir, GAP)
+        live_scores = predict(train, live_sample, QLIB_FEATURES, qlib_dir, GAP)
         live_lists = {EXTRA: live}
-        live_lists.update({name: picks(live_sample, score) for name, score in live_scores.items()})
+        live_lists.update({name: picks(live_sample, score, count=5)
+                           for name, score in live_scores.items()})
         live = merge_top_lists(live_sample, live_lists, count=watch_count)
         live["规则"] = MERGED
     else:
         live = live.assign(规则=EXTRA)
-    return pd.DataFrame(records), pd.concat(history), live, winner
+    history_frame = pd.concat(history)
+    history_frame.attrs["qlib_direction"] = pd.DataFrame(qlib_direction)
+    return pd.DataFrame(records), history_frame, live, winner
