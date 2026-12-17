@@ -265,6 +265,7 @@ python3 main.py factors --min-n 5    # 判定有效的最小命中数（默认 3
 
 ```bash
 cd /Users/huhu/claude-workspace/stock
+.venv-qlib/bin/python main.py hot_predict --qlib
 .venv-qlib/bin/python main.py hot_predict --refresh --qlib
 ```
 
