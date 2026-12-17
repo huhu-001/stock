@@ -29,11 +29,14 @@ def split_history(train, sample, gap):
 
 
 def rank_live(sample, scores):
-    """保留每个模型各自的截面前五。"""
-    return pd.concat([
-        picks(sample, score).assign(模型=name)
-        for name, score in scores.items()
-    ], ignore_index=True)
+    """保留每个模型各自的截面前十，并附可解释的风险标签。"""
+    from .hot_predict import picks, risk_label
+    frames = []
+    for name, score in scores.items():
+        top = picks(sample, score, count=10).assign(模型=name)
+        top["风险"] = [risk_label(row, sample) for _, row in top.iterrows()]
+        frames.append(top)
+    return pd.concat(frames, ignore_index=True)
 
 
 def predict(train, sample, factors, experiment_dir, gap):

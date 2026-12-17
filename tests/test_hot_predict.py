@@ -84,6 +84,31 @@ def test_ranking_per_day():
     assert top.groupby("day").r1.apply(lambda r: r.is_monotonic_decreasing).all()
 
 
+def test_all_model_live_returns_top_ten_with_test_win_rate_and_risk_labels():
+    from quant.hot_predict import all_model_live
+    data, dates = panel(history())
+    report, _, _ = evaluate(data, dates)
+    ranked = all_model_live(data, dates, report, count=10)
+    assert set(ranked.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨"}
+    assert set(ranked.目标) == {"强势", "盈利"}
+    assert ranked.groupby(["目标", "模型"]).size().le(10).all()
+    assert ranked["测试净胜率%"].notna().all()
+    assert set(ranked.风险) <= {"低", "中", "高"}
+
+
+def test_rank_merge_rewards_consensus_and_limits_to_ten():
+    from quant.hot_predict import merge_rankings
+    data = pd.DataFrame({
+        "code": ["a", "b", "c", "a", "b", "d"],
+        "模型": ["m1"]*3 + ["m2"]*3,
+        "排名": [1, 2, 3, 2, 1, 3],
+        "close": [10]*6,
+    })
+    merged = merge_rankings(data, ["模型"], count=2)
+    assert merged.code.tolist() == ["a", "b"]
+    assert merged.支持条件数.tolist() == [2, 2]
+
+
 def test_limit_loss_counted_in_model_selection():
     from quant.hot_predict import metrics
     bars = history()

@@ -4,6 +4,16 @@ import pytest
 
 from quant import intraday as model
 from quant.hot_predict import COST, panel
+from quant.intraday_report import trade_gate_passed
+
+
+def test_trade_gate_requires_positive_results_in_both_held_out_periods():
+    good = {"净均值%": .2, "净胜率%": 51}
+    assert trade_gate_passed({"验证": good, "测试": good})
+    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": -.5, "净胜率%": 55}})
+    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": .1, "净胜率%": 50}})
+    assert not trade_gate_passed({"验证": good})
+    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": float("nan"), "净胜率%": 60}})
 
 
 def example():

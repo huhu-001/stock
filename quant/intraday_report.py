@@ -1,12 +1,31 @@
 """同一份盘后行情的盘中机会、持仓风险及逐笔回放。"""
 from html import escape
 
+import numpy as np
 import pandas as pd
 
 from .data import market_prefix
 from .intraday import (EXTRA, FACTORS, GAP, INPUTS, MERGED, POOL, evaluate,
                        exit_replay, prepare)
 from .swing_report import spark
+
+
+def trade_gate_passed(execution):
+    """Enable entry prices only when both held-out periods clear the basic gate."""
+    for phase in ("验证", "测试"):
+        metrics = (execution or {}).get(phase)
+        if not metrics:
+            return False
+        try:
+            net_mean = float(metrics["净均值%"])
+            net_win_rate = float(metrics["净胜率%"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not np.isfinite(net_mean) or not np.isfinite(net_win_rate):
+            return False
+        if net_mean <= 0 or net_win_rate <= 50:
+            return False
+    return True
 
 
 def comparison(summary, winner, phase):
@@ -24,21 +43,28 @@ def comparison(summary, winner, phase):
 def model_watch_table(model_live, bars):
     if model_live is None or model_live.empty:
         return ""
-    groups = []
-    for name, frame in model_live.groupby("模型", sort=False):
-        rows = []
-        for _, row in frame.iterrows():
-            url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
-            series = bars[bars.code == row.code].sort_values("date").close.tail(20)
-            rows.append(f"""<tr><td>{row.排名}</td><td><a href="{url}" target="_blank" rel="noopener">
-{escape(row['name'])}</a><small>{row.code}</small></td><td>{row.close:.2f}</td>
-<td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td><td>{row.score:.4f}</td>
-<td>{spark(list(series))}</td></tr>""")
-        groups.append(f"""<h3>{escape(name)} · 当日预测前五</h3><section><table>
-<thead><tr><th>排名</th><th>股票</th><th>收盘</th><th>今日涨幅</th><th>量比</th><th>预测排序分</th><th>近 20 日</th></tr></thead>
-<tbody>{''.join(rows)}</tbody></table></section>""")
-    return f"""<h2>Qlib 模型的当日候选</h2><p>两张名单各由对应模型直接排序，未做新闻调整。
-历史测试期单笔净均值为负，以下名单用于核对模型实际输出。</p>{''.join(groups)}"""
+    merged = []
+    for code, frame in model_live.groupby("code", sort=False):
+        row = frame.sort_values("排名").iloc[0].copy()
+        row["合并分"] = sum(11 - int(rank) for rank in frame.排名)
+        row["支持模型"] = "、".join(frame.模型.astype(str).drop_duplicates())
+        row["模型数"] = frame.模型.nunique()
+        merged.append(row)
+    merged = pd.DataFrame(merged).sort_values(
+        ["合并分", "模型数", "code"], ascending=[False, False, True]).head(10)
+    rows = []
+    for rank, (_, row) in enumerate(merged.iterrows(), 1):
+        url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
+        series = bars[bars.code == row.code].sort_values("date").close.tail(20)
+        rows.append(f"""<tr><td>{rank}</td><td>{escape(row['支持模型'])}</td><td>{row['模型数']}</td>
+<td><a href="{url}" target="_blank" rel="noopener">{escape(row['name'])}</a><small>{row.code}</small></td>
+<td>{row.close:.2f}</td><td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td>
+<td>{row['合并分']}</td><td>{row.风险}</td><td>{spark(list(series))}</td></tr>""")
+    return f"""<h2>Qlib 模型合并前十</h2><p>LightGBM 与 DoubleEnsemble 按前十名次积分合并。
+Qlib 两个模型没有单独计算留出测试净胜率，因此不显示胜率。名单仅用于核对模型排序。</p>
+<section><table><thead><tr><th>排名</th><th>支持模型</th><th>模型数</th><th>股票</th><th>收盘</th><th>今日涨幅</th>
+<th>量比</th><th>合并分</th><th>风险</th><th>近 20 日</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></section>"""
 
 
 def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
@@ -46,15 +72,22 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
     test = summary[summary.阶段 == "测试"].set_index("规则")
     valid = summary[summary.阶段 == "验证"].iloc[0]
     chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
+    ex = execution or {}
+    valid_exec, test_exec = ex.get("验证", {}), ex.get("测试", {})
+    trade_gate = trade_gate_passed(ex)
     cards = []
     for _, r in live.iterrows():
         url = f"https://quote.eastmoney.com/{market_prefix(r.code)}{r.code}.html"
         series = bars[bars.code == r.code].sort_values("date").close.tail(20)
-        low = round(float(r.close) * .97 + 1e-8, 2)
-        high = round(float(r.close) * 1.03 + 1e-8, 2)
+        if trade_gate:
+            low = round(float(r.close) * .97 + 1e-8, 2)
+            high = round(float(r.close) * 1.03 + 1e-8, 2)
+            entry_cell = f"{low:.2f}–{high:.2f}<small>成交价 P：止盈 ≥ 1.04P，止损 ≤ 0.97P</small>"
+        else:
+            entry_cell = "暂不生成买入区间<small>仅作观察</small>"
         cards.append(f"""<tr><td><a href="{url}" target="_blank" rel="noopener">{escape(r['name'])}</a>
 <small>{r.code} · {int(r.get('模型数', 1))}/3 模型同选</small></td><td>{r.close:.2f}</td><td>{r.r1:+.2%}</td><td>{r.r5:+.2%}</td>
-<td>{r.volume_ratio:.2f}</td><td>{low:.2f}–{high:.2f}<small>成交价 P：止盈 ≥ 1.04P，止损 ≤ 0.97P</small></td><td>{spark(list(series))}</td></tr>""")
+<td>{r.volume_ratio:.2f}</td><td>{entry_cell}</td><td>{spark(list(series))}</td></tr>""")
     matrix = []
     for label, period, count in [("买入日 · 不可卖", "当日", "开盘成交"), ("首个可卖日", "次日", "次日有效"),
                                  ("前 3 个可卖日", "三日", "三日有效"), ("前 5 个可卖日", "五日", "完整路径")]:
@@ -67,8 +100,6 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
     if MERGED in set(live.get("规则", [])):
         heading = "三模型合并前五"
-    ex = execution or {}
-    test_exec = ex.get("测试", {})
     execution_html = f"""<h2>执行规则与历史留出回放</h2>
 <p>次日开盘相对报告收盘价在 −3% 至 +3%（含）才买。低于区间视为异常跳空不接，高于区间不追。
 买入后第 1 至第 3 个交易日内，止盈 +4%，止损 −3%，触发后退出；都未触发则第 3 日收盘退出。
@@ -76,6 +107,9 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
 <p>三模型合并策略测试期在此规则下模拟买入 {test_exec.get('买入', 0)} 笔，净胜率
 {test_exec.get('净胜率%', float('nan')):.1f}%，单笔净均值 {test_exec.get('净均值%', float('nan')):+.2f}%，
 平均最深浮亏 {test_exec.get('平均回撤%', float('nan')):.2f}%。这是历史模拟统计，无法保证下一笔结果。</p>"""
+    if not trade_gate:
+        execution_html += """<aside>买入门槛未通过：验证段和测试段必须同时达到净均值为正、净胜率高于 50%。
+当前结果未达到，因此名单仅供观察，报告不生成买入价带。</aside>"""
     execution_html += """<p>次日收盘后运行命令
 <code>.venv-qlib/bin/python main.py hot_predict --refresh --qlib</code>。
 若要启用盘后新闻复核，再加 <code>--news</code>。脚本完成后打开同目录的
@@ -93,13 +127,13 @@ th{{background:#edf5f3;font-size:13px}}svg{{vertical-align:middle}}summary{{curs
 details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-top:14px;font-size:13px}}
 </style></head><body>
 <header><strong>HOT　/　沪深主板</strong><span>{dates[-1]:%Y.%m.%d} 收盘</span></header>
-<h1>盘中上涨机会 · 次日开盘计划</h1>
+<h1>盘中上涨机会 · {'次日开盘计划' if trade_gate else '仅供观察'}</h1>
 <aside>原先选出的「{winner}」在测试期单笔净均值 {chosen['单笔净均值%']:+.2f}%，同期候选池 {pool['单笔净均值%']:+.2f}%。
 下表「市场分组」是看过首轮结果后增加的实验，单笔净均值 {study['单笔净均值%']:+.2f}%，尚未独立验证。</aside>
 {extra}
 <h2>下个交易日 · {heading}</h2>
-<p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。名单在收盘后固定。仅在次日开盘满足下方价格带时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
-<section><table><thead><tr><th>观察股</th><th>信号收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘可买范围 / 元</th><th>近 20 日</th></tr></thead>
+<p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。名单在收盘后固定。{('只在次日开盘满足下方价格带时按开盘价模拟买入，未满足不补选。' if trade_gate else '当前回测未达到买入门槛，名单仅作观察，不作为买入信号。')}股票名可查看东方财富行情。</p>
+<section><table><thead><tr><th>观察股</th><th>信号收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>{'开盘可买范围 / 元' if trade_gate else '交易状态'}</th><th>近 20 日</th></tr></thead>
 <tbody>{''.join(cards)}</tbody></table></section>
 {model_tables}
 {execution_html}
@@ -162,7 +196,7 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", 
     files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
              "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
     if model_live is not None:
-        model_cols = ["模型", "排名", *keys, "score"]
+        model_cols = ["模型", "排名", *keys, "score", "风险"]
         files["Qlib模型观察"] = model_live[model_cols].rename(
             columns={**keys, "score": "预测排序分"})
     if execution:
