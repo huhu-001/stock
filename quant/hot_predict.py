@@ -306,23 +306,6 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
 
     compare = table_rows("验证")
     held = table_rows("测试")
-    qlib_rows = pd.DataFrame()
-    if intraday is not None:
-        qlib_csv = Path(intraday).parent / f"Qlib模型观察_{dates[-1]:%Y%m%d}.csv"
-        if qlib_csv.exists():
-            qlib_rows = pd.read_csv(qlib_csv, dtype={"代码": str}).rename(columns={
-                "代码": "code", "名称": "name", "收盘": "close", "涨幅": "r1",
-                "五日涨幅": "r5", "预测排序分": "score"})
-            qlib_rows["目标"] = "下一交易日收盘上涨"
-            rate_path = qlib_csv.with_name(f"Qlib收盘上涨回测_{dates[-1]:%Y%m%d}.csv")
-            rates = {}
-            if rate_path.exists():
-                rates = pd.read_csv(rate_path)
-                rates = rates[rates.阶段 == "测试"].set_index("模型")["入选收盘上涨%"].to_dict()
-            qlib_rows["测试净胜率%"] = qlib_rows["模型"].map(rates) if "模型" in qlib_rows else np.nan
-            qlib_rows["支持条件平均测试净胜率%"] = qlib_rows["测试净胜率%"]
-            qlib_rows["排名"] = pd.to_numeric(qlib_rows["排名"])
-    qlib_top = merge_rankings(qlib_rows, ["模型"])
     other_top = merge_rankings(all_ranked, ["目标", "模型"])
 
     def candidate_table(frame, show_win_rate):
@@ -340,9 +323,7 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
                 "<th>当日涨幅</th><th>近五日涨幅</th><th>支持模型数</th><th>合并分</th>"
                 f"<th>历史参考胜率</th><th>风险</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
 
-    qlib_table = candidate_table(qlib_top, True)
     other_table = candidate_table(other_top, True)
-    qlib_top.to_csv(path.parent / f"Qlib合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
     other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
     if names.empty:
         watch = "<aside>当前没有通过历史收益门槛的可执行名单。上表保留各模型排序，供比较和复盘，不代表买入信号。</aside>"
@@ -365,12 +346,8 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
 {link}
 <h2>候选前十</h2>
-<p>表一在 Qlib 两个模型的验证和测试都高于全体收盘上涨率时，才按名次积分合并。
-目标是下一交易日收盘高于信号日收盘。表二将其他模型和量价条件的前十按名次积分合并。
-支持模型数越多，说明该股出现在更多来源名单中。风险标签只是行情特征提示，不是上涨概率。</p>
-<h3>Qlib LightGBM + DoubleEnsemble 合并前十</h3>
-{qlib_table}
-<p>历史参考胜率是前五名在测试期收盘上涨的比例，不是单只股票的上涨概率。没有高于全体时，表一留空。</p>
+<p>其他模型和量价条件的前十按名次积分合并。支持条件数越多，说明该股出现在更多来源名单中。
+风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率，不是单只股票的上涨概率。</p>
 <h3>其他模型与量价条件合并前十</h3>
 {other_table}
 {watch}
@@ -428,8 +405,7 @@ def run(args, cfg):
     intraday = None
     if len(dates) - df.day.min() >= MIN_HISTORY:
         intraday = publish(out, bars, df, dates, page, news=getattr(args, "news", False),
-                           model=cfg.get("news", {}).get("model", "qwen3.5:latest"),
-                           use_qlib=getattr(args, "qlib", False))
+                           model=cfg.get("news", {}).get("model", "qwen3.5:latest"))
     else:
         print("历史长度仅支持原收盘模型，已跳过五日盘中回放。")
     write_page(page, forecasts, report, bars, dates, comparison, intraday, all_ranked)
