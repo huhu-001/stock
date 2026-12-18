@@ -12,9 +12,21 @@ from sklearn.preprocessing import StandardScaler
 from .data import make_provider
 from .timeutil import last_close_time
 
+# 个股日线因子。尾盘和盘中策略共用这一列，不要把只在本模块生成的情绪列加进来。
 FEATURES = ["r1", "r3", "r5", "r20", "volatility", "volume_ratio", "position",
             "gap", "range", "breakout", "liquidity", "relative"]
-TARGETS = {"强势": "next_return", "盈利": "marked_net"}
+SENTIMENT = ["breadth", "limit_up", "broken",
+             "r1_breadth", "volume_breadth", "r1_limit", "volume_limit",
+             "r1_broken", "volume_broken"]
+# General close and intraday rules use the base feature list.
+MODEL_FEATURES = list(FEATURES)
+TARGETS = {"强势": "next_return", "盈利": "marked_net", "收涨": "next_return"}
+LABEL_CUT = {"强势": .05, "盈利": 0., "收涨": 0.}
+TARGET_FEATURES = {
+    "强势": FEATURES + SENTIMENT[3:],
+    "盈利": list(FEATURES),
+    "收涨": list(FEATURES),
+}
 COST = 0.002
 SKIP_OPEN = 0.098
 
@@ -38,6 +50,9 @@ def load_bars(cfg, refresh, cutoff):
                 print(f"  日线 {done}/{total}", flush=True)
 
         provider.daily_batch(pool.index, max_workers=data["max_workers"], progress=progress)
+        raw_data = dict(cfg["data"], cache_dir=str(cache), adjust="")
+        raw_provider = make_provider(dict(cfg, data=raw_data))
+        raw_provider.daily_batch(pool.index, max_workers=data["max_workers"], progress=progress)
     frames = []
     for code, name in pool.items():
         path = cache / "daily" / f"{code}_qfq.csv"
@@ -47,11 +62,98 @@ def load_bars(cfg, refresh, cutoff):
     if not frames:
         raise SystemExit("无日线，请先运行 hot_predict --refresh")
     bars = pd.concat(frames, ignore_index=True).drop_duplicates(["code", "date"])
+    bars = attach_raw(bars, cache / "daily")
     counts = bars.groupby("date").size()
     if counts.empty or counts.iloc[-1] < len(pool) * .9:
         raise SystemExit("末日行情覆盖不足 90%，请检查日期或使用 --refresh 更新后重试")
     print(f"末日行情 {counts.index[-1]:%Y-%m-%d}，覆盖 {counts.iloc[-1]}/{len(pool)}")
     return bars
+
+
+def attach_raw(bars, folder):
+    """合并未复权缓存，保留较新文件的重叠日期和各文件独有日期。"""
+    frames = []
+    folder = Path(folder)
+    for code, part in bars.groupby("code", sort=False):
+        sources = []
+        for path in (folder / f"{code}_raw.csv", folder / f"{code}_none.csv"):
+            if not path.exists():
+                continue
+            raw = pd.read_csv(path, usecols=["date", "high", "close"], parse_dates=["date"])
+            raw["source_mtime"] = path.stat().st_mtime_ns
+            sources.append(raw)
+        if not sources:
+            continue
+        raw = pd.concat(sources, ignore_index=True).sort_values(["date", "source_mtime"])
+        # newer cache wins on overlap, while older-only dates remain available.
+        raw = raw.groupby("date", as_index=False)[["high", "close"]].last()
+        raw["code"] = code
+        frames.append(raw)
+    if not frames:
+        return bars.assign(raw_high=np.nan, raw_close=np.nan, raw_prev=np.nan, raw_age=np.nan)
+    raw = pd.concat(frames, ignore_index=True).sort_values(["code", "date"])
+    raw["raw_prev"] = raw.groupby("code").close.shift()
+    raw = raw.rename(columns={"high": "raw_high", "close": "raw_close"})
+    keep = raw[["code", "date", "raw_high", "raw_close", "raw_prev"]]
+    keep = keep.drop_duplicates(["code", "date"], keep="last")
+    return bars.merge(keep, on=["code", "date"], how="left")
+
+
+def limit_up_price(prev, ratio=1.1):
+    """涨停价：昨收乘涨跌幅限制后按分四舍五入。"""
+    prev_arr = np.asarray(prev, dtype=float)
+    cents = np.round(prev_arr * 100)
+    price = np.floor(cents * np.asarray(ratio, dtype=float) + .5) / 100
+    price[~np.isfinite(prev_arr)] = np.nan
+    return price
+
+
+def add_sentiment(df, prev):
+    """用当日已收盘行情计算市场情绪，并与个股涨幅、量比相乘。
+
+    只使用未复权行情。除权日价格基准无法和前复权信号日可靠对齐时，
+    不计入涨停和炸板分母。当前缓存没有上市日期，无法可靠识别新股无涨跌幅限制日。
+    """
+    ratio = np.full(len(df), 1.1)
+    if "name" in df.columns:
+        ratio = np.where(df.name.astype(str).str.contains("ST", na=False), 1.05, ratio)
+    if {"raw_close", "raw_high", "raw_prev"}.issubset(df.columns):
+        ref = df.raw_prev.to_numpy(dtype=float)
+        close = df.raw_close.to_numpy(dtype=float)
+        high = df.raw_high.to_numpy(dtype=float)
+        qfq_prev = np.asarray(prev, dtype=float)
+        factor = df.close.to_numpy(dtype=float) / close
+        factor_prev = qfq_prev / ref
+        same_basis = np.isfinite(factor) & np.isfinite(factor_prev) & (
+            np.abs(factor - factor_prev) <= 1e-3 * np.abs(factor_prev))
+    else:
+        # 前复权价格不能作为交易所涨停价的基准。
+        ref = np.full(len(df), np.nan)
+        close = np.full(len(df), np.nan)
+        high = np.full(len(df), np.nan)
+        same_basis = np.zeros(len(df), dtype=bool)
+    up_px = limit_up_price(ref, ratio)
+    finite = same_basis & np.isfinite(up_px)
+    sealed = finite & (close + 1e-6 >= up_px)
+    touched = finite & (high + 1e-6 >= up_px)
+    day = df.day
+    df["breadth"] = df.groupby("day").r1.transform(lambda s: np.nanmean(s.to_numpy(dtype=float) > 0))
+    known = pd.Series(finite, index=df.index)
+    df["limit_data_valid"] = finite
+    known_n = known.groupby(day).transform("sum")
+    seal_n = pd.Series(sealed, index=df.index).groupby(day).transform("sum")
+    touch_n = pd.Series(touched, index=df.index).groupby(day).transform("sum")
+    broke_n = pd.Series(touched & ~sealed, index=df.index).groupby(day).transform("sum")
+    df["limit_up"] = np.divide(seal_n, known_n, out=np.full(len(df), np.nan), where=known_n.to_numpy() > 0)
+    df["broken"] = np.divide(broke_n, touch_n, out=np.zeros(len(df), dtype=float), where=touch_n.to_numpy() > 0)
+    df.loc[known_n.eq(0), "broken"] = np.nan
+    df["r1_breadth"] = df.r1 * (df.breadth - .5)
+    df["volume_breadth"] = df.volume_ratio * df.breadth
+    df["r1_limit"] = df.r1 * df.limit_up
+    df["volume_limit"] = df.volume_ratio * df.limit_up
+    df["r1_broken"] = df.r1 * df.broken
+    df["volume_broken"] = df.volume_ratio * df.broken
+    return df
 
 
 def panel(bars):
@@ -71,6 +173,7 @@ def panel(bars):
     df["breakout"] = c / g.high.transform(lambda x: x.shift().rolling(20).max()) - 1
     df["liquidity"] = np.log(df.amount.clip(lower=1))
     df["relative"] = df.r1 - df.groupby("day").r1.transform("median")
+    add_sentiment(df, prev)
 
     # 停牌不能跳到复牌日成交。开盘近涨停、卖出日收于近跌停时不假设成交。
     entry = g.open.shift(-1)
@@ -85,19 +188,22 @@ def panel(bars):
     # 涨跌停附近的股票次日往往无法按信号价成交，和尾盘模型使用同一条界限。
     eligible = ((c >= 3) & (df.amount >= 1e8) & (df.volume > 0) & (g.cumcount() >= 59)
                 & df.r1.abs().lt(.095))
-    return df[eligible & np.isfinite(df[FEATURES]).all(axis=1)].copy(), dates
+    return df[eligible & np.isfinite(df[MODEL_FEATURES]).all(axis=1)].copy(), dates
 
 
-def scores(train, sample, target):
+def scores(train, sample, target, columns=None):
     key = TARGETS[target]
+    cols = list(columns or TARGET_FEATURES[target])
     data = train.dropna(subset=[key])
-    y = data[key] > (.05 if key == "next_return" else 0)
+    y = data[key] > LABEL_CUT[target]
     if y.nunique() < 2:
         raise SystemExit("训练样本缺少正例或负例")
     model = make_pipeline(StandardScaler(), LogisticRegression(C=.1, max_iter=300))
-    model.fit(data[FEATURES], y)
+    model.fit(data[cols], y)
     result = pd.DataFrame(index=sample.index)
-    result["逻辑回归"] = model.decision_function(sample[FEATURES])
+    result["逻辑回归"] = model.decision_function(sample[cols])
+    if target == "收涨":
+        return result
     ranks = sample.groupby("day")[["r1", "volatility", "volume_ratio"]].rank(pct=True)
     result["放量波动"] = ranks.volatility + ranks.volume_ratio
     result["短线反转"] = -sample.r1
@@ -131,8 +237,8 @@ def continuation(df, start, stop):
         return picks(sample.iloc[:0], np.nan)
     model = HistGradientBoostingRegressor(max_iter=60, max_leaf_nodes=10,
                                          min_samples_leaf=150, early_stopping=False, random_state=42)
-    model.fit(train[FEATURES], train.next_return)
-    return picks(sample, model.predict(sample[FEATURES]))
+    model.fit(train[MODEL_FEATURES], train.next_return)
+    return picks(sample, model.predict(sample[MODEL_FEATURES]))
 
 
 def compare_strength(df, dates):
@@ -180,7 +286,7 @@ def evaluate(df, dates):
     if any(len(part.groupby("day")) != size for part, size in [(valid, 40), (test, 40), (live, 1)]):
         raise SystemExit("评估期存在缺失交易日或无可选股票")
     report, details, forecasts = [], [], []
-    for target in ("强势", "盈利"):
+    for target in TARGETS:
         candidates = scores(train, valid, target)
         results = {name: metrics(picks(valid, candidates[name])) for name in candidates}
         winner = max(results, key=lambda k: prefer(results[k]))
@@ -204,7 +310,7 @@ def evaluate(df, dates):
 
 def chosen_book(report):
     valid = report[report.阶段 == "验证"]
-    picked = report[(report.阶段 == "测试") & report.目标.isin(["强势", "盈利"])]
+    picked = report[(report.阶段 == "测试") & report.目标.isin(TARGETS)]
 
     def key(row):
         hit = valid[(valid.目标 == row.目标) & (valid.模型 == row.模型)].iloc[0]
@@ -243,7 +349,7 @@ def all_model_live(df, dates, report, count=10):
     fit = df[df.day <= end - 2]
     live = df[df.day == end]
     rows = []
-    for target in ("强势", "盈利"):
+    for target in TARGETS:
         ranked = scores(fit, live, target)
         for model_name in ranked.columns:
             top = picks(live, ranked[model_name], count=count).copy()
@@ -262,6 +368,59 @@ def all_model_live(df, dates, report, count=10):
     if not rows:
         return pd.DataFrame()
     return pd.concat(rows, ignore_index=True)
+
+
+def sentiment_walkforward(df, dates, folds=3, window=40):
+    """Compare baseline and sentiment feature sets over fully settled rolling windows."""
+    end = len(dates) - 3
+    first = end - folds * window + 1
+    common = FEATURES + SENTIMENT
+    results = []
+    variants = [
+        ("原始12因子", FEATURES),
+        ("全部9个情绪因子", FEATURES + SENTIMENT),
+        ("6个个股交互因子", FEATURES + SENTIMENT[3:]),
+    ]
+    for fold in range(folds):
+        start = first + fold * window
+        stop = start + window - 1
+        train = df[(df.day < start - 2) & df.next_return.notna()]
+        sample = df[df.day.between(start, stop)]
+        train = train[np.isfinite(train[common]).all(axis=1)]
+        sample = sample[np.isfinite(sample[common]).all(axis=1)]
+        for target in TARGETS:
+            for variant, columns in variants:
+                score = scores(train, sample, target, columns)["逻辑回归"]
+                stats = metrics(picks(sample, score))
+                results.append({
+                    "阶段": fold + 1,
+                    "起始": dates[start],
+                    "结束": dates[stop],
+                    "目标": target,
+                    "因子方案": variant,
+                    **stats,
+                })
+    return pd.DataFrame(results)
+
+
+def summarize_sentiment_validation(detail):
+    """Summarize fold means and paired net-return deltas against the 12-factor model."""
+    rows = []
+    for target, group in detail.groupby("目标", sort=False):
+        base = group[group["因子方案"] == "原始12因子"].set_index("阶段")
+        for variant, part in group.groupby("因子方案", sort=False):
+            aligned = part.set_index("阶段")
+            delta = aligned["平均净收益%"] - base["平均净收益%"]
+            rows.append({
+                "目标": target,
+                "因子方案": variant,
+                "次日上涨率%": aligned["次日上涨%"].mean(),
+                "平均净收益%": aligned["平均净收益%"].mean(),
+                "净收益变化百分点": delta.mean(),
+                "净收益改善段数": int(delta.gt(0).sum()),
+                "分段数": len(delta),
+            })
+    return pd.DataFrame(rows)
 
 
 def unique_model_lists(frame):
@@ -297,12 +456,15 @@ def merge_rankings(frame, groups, count=10):
         if "测试净胜率%" in stock:
             record["支持条件平均测试净胜率%"] = stock["测试净胜率%"].mean()
         rows.append(record)
-    return (pd.DataFrame(rows).sort_values(["合并分", "支持条件数", "code"],
-                                          ascending=[False, False, True])
-            .head(count).reset_index(drop=True))
+    result = (pd.DataFrame(rows).sort_values(["合并分", "支持条件数", "code"],
+                                             ascending=[False, False, True])
+              .head(count).reset_index(drop=True))
+    result["排名"] = np.arange(1, len(result) + 1)
+    return result
 
 
-def write_page(path, names, report, bars, dates, comparison, intraday=None, all_ranked=None):
+def write_page(path, names, report, bars, dates, comparison, intraday=None, all_ranked=None,
+               sentiment_summary=None):
     from .data import market_prefix
 
     book = chosen_book(report)
@@ -370,6 +532,19 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
     view = comparison[["阶段", "起始", "结束", "模型", "信号数", "次日上涨%", "次日均涨幅%",
                        "盘中达3%占比", "平均净收益%"]]
     strength = view.to_html(index=False, border=0, na_rep="待结算", float_format=lambda x: f"{x:.2f}%")
+    sentiment_table = ""
+    if sentiment_summary is not None and not sentiment_summary.empty:
+        table = sentiment_summary.rename(columns={
+            "次日上涨率%": "次日上涨率均值%",
+            "平均净收益%": "平均净收益均值%",
+            "净收益变化百分点": "相对原12因子变化百分点",
+        })
+        sentiment_table = table.to_html(index=False, border=0,
+            formatters={
+                "次日上涨率均值%": lambda x: f"{x:.2f}%",
+                "平均净收益均值%": lambda x: f"{x:+.2f}%",
+                "相对原12因子变化百分点": lambda x: f"{x:+.2f}",
+            })
     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>HOT · {day:%Y-%m-%d}</title>
 <style>
@@ -390,19 +565,25 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 {other_table}
 {watch}
 <h2>各模型前十</h2>
-<p>下面是合并前的原始名单。名次第 1 记 10 分，第 10 记 1 分。放量波动、短线反转、追涨在两个目标下名单相同，上面的合并只计一次。逻辑回归两份名单不同，分别计分。</p>
+<p>下面是合并前的原始名单。名次第 1 记 10 分，第 10 记 1 分。放量波动、短线反转、追涨在强势和盈利下名单相同，上面的合并只计一次。强势、盈利、收涨三份逻辑回归名单不同，分别计分。</p>
 {sources}
 <h2>强势延续能否改善前五名表现？</h2>
 <p>按信号日分组，每日最多 5 只。次日涨幅与盘中最高涨幅均以信号日收盘为基准。盘中触及 3% 不代表能赚 3%。
 净收益按次日开盘模拟买入、再下一交易日收盘估值，扣往返成本 0.2%。昨日回放是事后重算。</p>
 <section>{strength}</section>
+<h2>情绪因子滚动验证</h2>
+<p>使用最近三个各 40 个已结算交易日的样本外窗口，每日取前五名，训练数据只取窗口开始前已结算的样本。
+表中是三段指标的均值，净收益变化以原 12 因子为基准。仅强势目标启用六个个股与市场情绪交互因子，盈利和收涨仍使用原 12 因子。数据缓存没有上市日期，无法可靠识别新股无涨跌幅限制日，因此这项因子验证仍需谨慎看待。</p>
+{sentiment_table}
 <p>原放量波动只看波动率和量比。上涨放量要求股价上涨、量比大于 1、收在日内区间上半部。
-上涨股回归用每段开始前已知的数据预测次日涨幅。两项新规则仅供研究，未参与下方选模。</p>
-<h2>验证期四个规则</h2>
+上涨股回归用每段开始前已知的数据预测次日涨幅。两项新规则仅供研究，未参与下方选模。
+收涨模型与强势、盈利并列，预测下一交易日收盘高于信号日收盘。市场涨停和炸板统计使用未复权日线，排除复权口径无法核对的日期。当前缓存没有上市日期，不能可靠识别新股无涨跌幅限制日，因此这些情绪统计仅供观察，尚未纳入模型打分。
+板块强度需要行业归属，尾盘资金需要全市场分钟线，当前缓存没有这两项，没有写入模型。</p>
+<h2>验证期规则</h2>
 <p>打勾的一行是验证期选出的规则。近跌停列统计卖出日收盘跌幅达到 9.8% 的笔数。</p>
 <table><thead><tr><th>目标</th><th>模型</th><th>涨超 5%</th><th>净胜率</th><th>平均净收益</th><th>近跌停</th></tr></thead>
 <tbody>{''.join(compare)}</tbody></table>
-<h2>测试期四个规则</h2>
+<h2>测试期规则</h2>
 <p>测试期只用于否决名单。同期全部候选净胜率 {base['净胜率%']:.1f}%，平均净收益 {base['平均净收益%']:+.2f}%。</p>
 <table><thead><tr><th>目标</th><th>模型</th><th>涨超 5%</th><th>净胜率</th><th>平均净收益</th><th>近跌停</th></tr></thead>
 <tbody>{''.join(held)}</tbody></table>
@@ -417,7 +598,12 @@ def run(args, cfg):
         cutoff = min(cutoff, pd.Timestamp(args.asof))
     bars = load_bars(cfg, args.refresh, cutoff)
     df, dates = panel(bars)
+    latest = df[df.day == len(dates) - 1]
+    valid_limits = int(latest.limit_data_valid.sum())
+    print(f"末日涨停价可核验 {valid_limits}/{len(latest)} 只")
     report, details, forecasts = evaluate(df, dates)
+    sentiment_detail = sentiment_walkforward(df, dates)
+    sentiment_summary = summarize_sentiment_validation(sentiment_detail)
     all_ranked = all_model_live(df, dates, report, count=10)
     forecasts = observation_list(report, forecasts)
     comparison, replay = compare_strength(df, dates)
@@ -434,6 +620,10 @@ def run(args, cfg):
     for name, table in [("回测", report), ("明细", trades), ("预测", forecast),
                         ("强势对比", comparison), ("强势明细", record)]:
         table.to_csv(out / f"{name}_{dates[-1]:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+    sentiment_detail.to_csv(out / f"情绪因子滚动验证_明细_{dates[-1]:%Y%m%d}.csv",
+                            index=False, encoding="utf-8-sig")
+    sentiment_summary.to_csv(out / f"情绪因子滚动验证_{dates[-1]:%Y%m%d}.csv",
+                             index=False, encoding="utf-8-sig")
     rank_cols = ["date", "目标", "模型", "排名", "code", "name", "close", "r1", "r5",
                  "volume_ratio", "验证净胜率%", "测试净胜率%", "风险"]
     all_ranked[rank_cols].rename(columns={
@@ -449,7 +639,8 @@ def run(args, cfg):
                            model=cfg.get("news", {}).get("model", "qwen3.5:latest"))
     else:
         print("历史长度仅支持原收盘模型，已跳过五日盘中回放。")
-    write_page(page, forecasts, report, bars, dates, comparison, intraday, all_ranked)
+    write_page(page, forecasts, report, bars, dates, comparison, intraday, all_ranked,
+               sentiment_summary)
     book = chosen_book(report)
     valid = report[(report.阶段 == "验证") & (report.目标 == book.目标) & (report.模型 == book.模型)].iloc[0]
     print(f"选中 {book.目标} / {book.模型}，验证期平均净收益 {valid['平均净收益%']:+.2f}%，"

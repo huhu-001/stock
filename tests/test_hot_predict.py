@@ -2,7 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from quant.hot_predict import COST, FEATURES, chosen_book, evaluate, panel, picks, prefer
+from quant.hot_predict import (COST, MODEL_FEATURES, add_sentiment, attach_raw, chosen_book,
+                               evaluate, limit_up_price, merge_rankings, panel, picks, prefer)
 
 
 def history():
@@ -26,7 +27,7 @@ def test_t_plus_one():
     changed, _ = panel(bars)
     assert np.isnan(changed.loc[80, "net"])
     assert np.isnan(changed.loc[88, "net"])
-    pd.testing.assert_frame_equal(data.loc[:80, FEATURES], changed.loc[:80, FEATURES])
+    pd.testing.assert_frame_equal(data.loc[:80, MODEL_FEATURES], changed.loc[:80, MODEL_FEATURES])
     suspended, _ = panel(bars.drop(81))
     assert np.isnan(suspended.loc[80, "next_return"])
     assert np.isnan(suspended.loc[80, "net"])
@@ -35,7 +36,7 @@ def test_t_plus_one():
 def test_holdout_isolation():
     data, dates = panel(history())
     report, details, live = evaluate(data, dates)
-    assert len(live) == 10
+    assert len(live) == 15
     assert details.groupby("目标").size().eq(200).all()
     tested = report[(report.阶段 == "测试") & (report.目标 == "强势")]
     assert set(tested.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨"}
@@ -90,7 +91,8 @@ def test_all_model_live_returns_top_ten_with_test_win_rate_and_risk_labels():
     report, _, _ = evaluate(data, dates)
     ranked = all_model_live(data, dates, report, count=10)
     assert set(ranked.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨"}
-    assert set(ranked.目标) == {"强势", "盈利"}
+    assert set(ranked.目标) == {"强势", "盈利", "收涨"}
+    assert set(ranked[ranked.目标 == "收涨"].模型) == {"逻辑回归"}
     assert ranked.groupby(["目标", "模型"]).size().le(10).all()
     assert ranked["测试净胜率%"].notna().all()
     assert set(ranked.风险) <= {"低", "中", "高"}
@@ -165,3 +167,102 @@ def test_observation_list_can_veto_but_not_reselect():
     assert observation_list(report, live).模型.tolist() == ["放量波动"]
     report.loc[2, "买后缺估值"] = 1
     assert observation_list(report, live).empty
+
+
+def test_sentiment_uses_limit_price_and_changes_stock_scores():
+    from quant.overnight import FACTORS
+    assert "limit_up" not in FACTORS
+    assert "r1_limit" not in FACTORS
+    assert limit_up_price([10.0])[0] == 11.0
+    assert limit_up_price([10.0], 1.05)[0] == 10.5
+    frame = pd.DataFrame({
+        "day": [0, 0, 0],
+        "name": ["甲", "乙", "丙"],
+        "close": [10.96, 10.50, 11.00],
+        "high": [10.96, 11.00, 11.00],
+        "r1": [.096, -.05, .10],
+        "volume_ratio": [1.2, 2.0, 1.5],
+        "raw_close": [10.96, 10.50, 11.00],
+        "raw_high": [10.96, 11.00, 11.00],
+        "raw_prev": [10.0, 10.0, 10.0],
+    })
+    add_sentiment(frame, pd.Series([10.0, 10.0, 10.0]))
+    assert frame.limit_up.tolist() == [1 / 3, 1 / 3, 1 / 3]
+    assert frame.broken.tolist() == [.5, .5, .5]
+    assert frame.r1_limit.nunique() == 3
+    assert frame.volume_broken.nunique() == 3
+
+
+def test_historical_limit_uses_raw_previous_close():
+    frame = pd.DataFrame({
+        "day": [0, 0],
+        "name": ["甲", "乙"],
+        "close": [5.50, 5.48],
+        "high": [5.50, 5.50],
+        "r1": [.10, .096],
+        "volume_ratio": [1.0, 2.0],
+        "raw_close": [11.00, 10.96],
+        "raw_high": [11.00, 10.96],
+        "raw_prev": [10.00, 10.00],
+    })
+    add_sentiment(frame, pd.Series([5.00, 5.00]))
+    assert frame.limit_up.tolist() == [.5, .5]
+    assert frame.broken.tolist() == [0.0, 0.0]
+    ex = frame.iloc[[0]].copy()
+    ex["r1"] = .01
+    ex["raw_close"] = 9.0
+    ex["raw_high"] = 9.0
+    ex["raw_prev"] = 10.0
+    ex["close"] = 5.05
+    add_sentiment(ex, pd.Series([5.00]))
+    assert np.isnan(ex.limit_up.iloc[0])
+    assert np.isnan(ex.broken.iloc[0])
+
+
+def test_sentiment_does_not_fall_back_to_adjusted_prices():
+    frame = pd.DataFrame({
+        "day": [0], "close": [11.0], "high": [11.0], "r1": [.10],
+        "volume_ratio": [1.0], "raw_close": [np.nan], "raw_high": [np.nan],
+        "raw_prev": [np.nan],
+    })
+    add_sentiment(frame, pd.Series([10.0]))
+    assert not frame.limit_data_valid.iloc[0]
+    assert np.isnan(frame.limit_up.iloc[0])
+    assert np.isnan(frame.broken.iloc[0])
+
+
+def test_attach_raw_joins_dates_and_calculates_previous_close(tmp_path):
+    raw_dates = pd.to_datetime(["2026-01-02", "2026-01-05"])
+    bars_dates = pd.to_datetime(["2026-01-02", "2026-01-05", "2026-01-06"])
+    bars = pd.DataFrame({"code": ["000001"] * 3, "date": bars_dates, "close": [5.0, 5.5, 5.4]})
+    pd.DataFrame({"date": raw_dates, "high": [10.0, 11.0], "close": [10.0, 11.0]}).to_csv(
+        tmp_path / "000001_raw.csv", index=False)
+    pd.DataFrame({"date": [raw_dates[-1], bars_dates[-1]], "high": [11.1, 10.9],
+                  "close": [11.05, 10.8]}).to_csv(tmp_path / "000001_none.csv", index=False)
+    joined = attach_raw(bars, tmp_path)
+    assert joined.raw_prev.iloc[0] != joined.raw_prev.iloc[0]
+    assert joined.raw_prev.iloc[1] == 10.0
+    assert joined.raw_high.tolist() == [10.0, 11.1, 10.9]
+
+
+def test_broken_rate_is_zero_with_valid_data_but_no_limit_touches():
+    frame = pd.DataFrame({
+        "day": [0], "close": [10.5], "high": [10.6], "r1": [.05],
+        "volume_ratio": [1.0], "raw_close": [10.5], "raw_high": [10.6],
+        "raw_prev": [10.0],
+    })
+    add_sentiment(frame, pd.Series([10.0]))
+    assert frame.limit_data_valid.iloc[0]
+    assert frame.broken.iloc[0] == 0
+
+
+def test_merged_rankings_include_merged_position():
+    frame = pd.DataFrame({
+        "code": ["a", "b", "b", "c"],
+        "模型": ["x", "x", "y", "y"],
+        "排名": [1, 2, 1, 2],
+        "close": [10] * 4,
+    })
+    merged = merge_rankings(frame, ["模型"])
+    assert merged.code.tolist() == ["b", "a", "c"]
+    assert merged.排名.tolist() == [1, 2, 3]
