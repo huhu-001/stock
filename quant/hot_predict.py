@@ -264,6 +264,23 @@ def all_model_live(df, dates, report, count=10):
     return pd.concat(rows, ignore_index=True)
 
 
+def unique_model_lists(frame):
+    """同一模型的名单完全相同时只保留一份，避免强势和盈利各加一次分。"""
+    if frame is None or frame.empty or "模型" not in frame.columns or "排名" not in frame.columns:
+        return frame
+    keys = ["目标", "模型"] if "目标" in frame.columns else ["模型"]
+    kept, seen = [], {}
+    for key, part in frame.groupby(keys, sort=False):
+        model = key[-1]
+        signature = tuple(part.sort_values("排名")["code"].astype(str))
+        signatures = seen.setdefault(model, set())
+        if signature in signatures:
+            continue
+        signatures.add(signature)
+        kept.append(part)
+    return pd.concat(kept, ignore_index=True) if kept else frame.iloc[:0]
+
+
 def merge_rankings(frame, groups, count=10):
     """Borda-style rank merge. Each source list contributes 11-rank points."""
     if frame is None or frame.empty:
@@ -306,7 +323,8 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
 
     compare = table_rows("验证")
     held = table_rows("测试")
-    other_top = merge_rankings(all_ranked, ["目标", "模型"])
+    ranked_once = unique_model_lists(all_ranked)
+    other_top = merge_rankings(ranked_once, ["目标", "模型"])
 
     def candidate_table(frame, show_win_rate):
         lines = []
@@ -325,6 +343,25 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
 
     other_table = candidate_table(other_top, True)
     other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+
+    def source_table(frame):
+        lines = []
+        for _, item in frame.sort_values("排名").iterrows():
+            url = f"https://quote.eastmoney.com/{market_prefix(str(item['code']))}{item['code']}.html"
+            lines.append(f"<tr><td>{int(item['排名'])}</td><td><a href=\"{url}\" target=\"_blank\" "
+                f"rel=\"noopener noreferrer\">{escape(str(item['name']))}</a> {item['code']}</td>"
+                f"<td>{item['close']:.2f}</td><td>{item['r1']:+.2%}</td><td>{item['r5']:+.2%}</td>"
+                f"<td>{escape(str(item['风险']))}</td></tr>")
+        return ("<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘价</th>"
+                "<th>当日涨幅</th><th>近五日涨幅</th><th>风险</th></tr></thead>"
+                f"<tbody>{''.join(lines)}</tbody></table></section>")
+
+    source_blocks = []
+    if all_ranked is not None and not all_ranked.empty:
+        for (target, model_name), frame in all_ranked.groupby(["目标", "模型"], sort=False):
+            source_blocks.append(f"<h3>{escape(str(target))} / {escape(str(model_name))}</h3>"
+                                 + source_table(frame))
+    sources = "".join(source_blocks)
     if names.empty:
         watch = "<aside>当前没有通过历史收益门槛的可执行名单。上表保留各模型排序，供比较和复盘，不代表买入信号。</aside>"
     else:
@@ -346,11 +383,15 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
 {link}
 <h2>候选前十</h2>
-<p>其他模型和量价条件的前十按名次积分合并。支持条件数越多，说明该股出现在更多来源名单中。
+<p>其他模型和量价条件的前十按名次积分合并。同一模型在强势和盈利下名单完全相同时只计一次。
+支持条件数越多，说明该股出现在更多来源名单中。
 风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率，不是单只股票的上涨概率。</p>
 <h3>其他模型与量价条件合并前十</h3>
 {other_table}
 {watch}
+<h2>各模型前十</h2>
+<p>下面是合并前的原始名单。名次第 1 记 10 分，第 10 记 1 分。放量波动、短线反转、追涨在两个目标下名单相同，上面的合并只计一次。逻辑回归两份名单不同，分别计分。</p>
+{sources}
 <h2>强势延续能否改善前五名表现？</h2>
 <p>按信号日分组，每日最多 5 只。次日涨幅与盘中最高涨幅均以信号日收盘为基准。盘中触及 3% 不代表能赚 3%。
 净收益按次日开盘模拟买入、再下一交易日收盘估值，扣往返成本 0.2%。昨日回放是事后重算。</p>

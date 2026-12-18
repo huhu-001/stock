@@ -96,6 +96,22 @@ def test_all_model_live_returns_top_ten_with_test_win_rate_and_risk_labels():
     assert set(ranked.风险) <= {"低", "中", "高"}
 
 
+def test_identical_target_lists_are_counted_once():
+    from quant.hot_predict import merge_rankings, unique_model_lists
+    data = pd.DataFrame({
+        "code": ["a", "b", "a", "b"],
+        "目标": ["强势", "强势", "盈利", "盈利"],
+        "模型": ["短线反转"] * 4,
+        "排名": [1, 2, 1, 2],
+        "close": [10] * 4,
+    })
+    once = unique_model_lists(data)
+    assert len(once) == 2
+    merged = merge_rankings(once, ["目标", "模型"], count=2)
+    assert merged.iloc[0].code == "a"
+    assert merged.iloc[0].合并分 == 10
+
+
 def test_rank_merge_rewards_consensus_and_limits_to_ten():
     from quant.hot_predict import merge_rankings
     data = pd.DataFrame({
