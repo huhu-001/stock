@@ -4,6 +4,16 @@ import pytest
 
 from quant import intraday as model
 from quant.hot_predict import COST, panel
+from quant.intraday_report import trade_gate_passed
+
+
+def test_trade_gate_requires_positive_results_in_both_held_out_periods():
+    good = {"净均值%": .2, "净胜率%": 51}
+    assert trade_gate_passed({"验证": good, "测试": good})
+    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": -.5, "净胜率%": 55}})
+    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": .1, "净胜率%": 50}})
+    assert not trade_gate_passed({"验证": good})
+    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": float("nan"), "净胜率%": 60}})
 
 
 def example():
@@ -40,6 +50,35 @@ def test_entry_limit_halt_and_limit_down():
     result = model.paths(f.copy(), bars, dates).iloc[0]
     assert result.blocked and result.pnl == pytest.approx(-.1-COST)
     assert result.peak5 == pytest.approx(.01)
+
+
+def test_qlib_label_uses_only_the_next_close():
+    # 第二天收盘没高于信号价时，第三天大涨也不改标签。
+    closes = np.array([[99.0, 110.0]])
+    assert model.next_close_up(closes, [100]).tolist() == [0.]
+    closes[0, 0] = 100.1
+    assert model.next_close_up(closes, [100]).tolist() == [1.]
+    assert np.isnan(model.next_close_up([[np.nan, 110.0]], [100])[0])
+
+
+def test_qlib_inputs_use_explicit_volume_and_trend_fields():
+    assert "volume_ratio" in model.QLIB_FEATURES
+    assert "volume5" in model.QLIB_FEATURES
+    assert "volatility" not in model.QLIB_FEATURES
+    assert "breadth" in model.QLIB_FEATURES
+
+
+def test_three_model_borda_merge_rewards_consensus():
+    sample = pd.DataFrame({"day": [1]*6, "code": list("abcdef"),
+                           "close": [10.]*6, "score": [6, 5, 4, 3, 2, 1]})
+    a = model.picks(sample, pd.Series([6, 5, 4, 3, 2, 1]), count=3)
+    b = model.picks(sample, pd.Series([5, 6, 4, 2, 3, 1]), count=3)
+    c = model.picks(sample, pd.Series([5, 4, 6, 3, 2, 1]), count=3)
+    merged = model.merge_top_lists(sample, {"现有推荐": a, "LightGBM": b,
+                                            "DoubleEnsemble": c}, count=3)
+    assert merged.iloc[0].code == "a"
+    assert merged.iloc[0].模型数 == 3
+    assert len(merged) == 3
 
 
 def test_exit_replay_gap_take_profit_and_conservative_double_touch():
