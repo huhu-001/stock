@@ -64,10 +64,10 @@ def test_qlib_probability_list_puts_the_highest_average_first():
     result = probability_list(sample, scores, count=2)
     assert result.code.tolist() == ["000002", "000003"]
     assert result.预测概率.min() > .45
-    assert result.r1.abs().is_monotonic_increasing
+    assert result.综合分.is_monotonic_decreasing
 
 
-def test_qlib_probability_list_puts_lower_risk_first():
+def test_qlib_probability_list_does_not_rank_by_risk_alone():
     sample = pd.DataFrame({
         "day": [1, 1], "code": ["000001", "000002"],
         "r1": [.08, .01], "r5": [-.12, .01],
@@ -80,7 +80,7 @@ def test_qlib_probability_list_puts_lower_risk_first():
     }
     result = probability_list(sample, scores, count=2)
     assert result.code.tolist() == ["000002", "000001"]
-    assert result.风险.tolist() == ["低", "高"]
+    assert result.综合分.iloc[0] > result.综合分.iloc[1]
 
 
 def test_qlib_list_requires_both_models_to_beat_the_pool():

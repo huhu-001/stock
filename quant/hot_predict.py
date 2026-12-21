@@ -347,17 +347,49 @@ def risk_label(row, sample):
     return "高" if count >= 2 else "中" if count == 1 else "低"
 
 
+def _scale_high(series):
+    values = pd.to_numeric(series, errors="coerce")
+    finite = values[np.isfinite(values)]
+    if finite.empty:
+        return pd.Series(0.0, index=series.index)
+    lo, hi = float(finite.min()), float(finite.max())
+    if hi <= lo:
+        return pd.Series(1.0, index=series.index)
+    return ((values - lo) / (hi - lo)).fillna(0.0)
+
+
+def _scale_low(series):
+    values = pd.to_numeric(series, errors="coerce")
+    finite = values[np.isfinite(values)]
+    if finite.empty:
+        return pd.Series(0.0, index=series.index)
+    lo, hi = float(finite.min()), float(finite.max())
+    if hi <= lo:
+        return pd.Series(1.0, index=series.index)
+    return ((hi - values) / (hi - lo)).fillna(0.0)
+
+
 def sort_stable(frame, score_col):
-    """风险低的在前；同风险时当日涨跌幅更小的在前；再按原分数从高到低。"""
+    """风险和其他展示指标等权打分，综合分高的在前。"""
     if frame is None or frame.empty:
         return frame
     ordered = frame.copy()
-    ordered["_risk"] = ordered["风险"].map({"低": 0, "中": 1, "高": 2}).fillna(3)
-    ordered["_move"] = ordered["r1"].abs()
+    parts = [
+        ordered["风险"].map({"低": 1.0, "中": 0.5, "高": 0.0}).fillna(0.0),
+        _scale_low(ordered["r1"].abs()),
+    ]
+    if "r5" in ordered:
+        parts.append(_scale_low(ordered["r5"].abs()))
+    if "支持条件数" in ordered:
+        parts.append(_scale_high(ordered["支持条件数"]))
+    parts.append(_scale_high(ordered[score_col]))
+    win_col = "支持条件平均测试净胜率%"
+    if win_col in ordered:
+        parts.append(_scale_high(ordered[win_col]))
+    ordered["综合分"] = sum(parts) / len(parts) * 100
     ordered = ordered.sort_values(
-        ["_risk", "_move", score_col, "code"],
-        ascending=[True, True, False, True])
-    return ordered.drop(columns=["_risk", "_move"])
+        ["综合分", score_col, "code"], ascending=[False, False, True])
+    return ordered
 
 
 def all_model_live(df, dates, report, count=10):
@@ -503,26 +535,6 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
     compare = table_rows("验证")
     held = table_rows("测试")
     ranked_once = unique_model_lists(all_ranked)
-    qlib_top = pd.DataFrame()
-    qlib_note = ""
-    if intraday is not None:
-        qlib_csv = Path(intraday).parent / f"Qlib模型观察_{dates[-1]:%Y%m%d}.csv"
-        if qlib_csv.exists():
-            qlib_top = pd.read_csv(qlib_csv, dtype={"代码": str}).rename(columns={
-                "代码": "code", "名称": "name", "收盘": "close", "涨幅": "r1",
-                "五日涨幅": "r5"})
-            if "预测概率" in qlib_top.columns and not qlib_top.empty:
-                qlib_top["预测概率"] = pd.to_numeric(qlib_top["预测概率"], errors="coerce")
-                qlib_top = qlib_top[np.isfinite(qlib_top["预测概率"])]
-                qlib_top = sort_stable(qlib_top, "预测概率").head(10).reset_index(drop=True)
-                qlib_top["排名"] = np.arange(1, len(qlib_top) + 1)
-            else:
-                qlib_top = pd.DataFrame()
-        rate_path = Path(intraday).parent / f"Qlib收盘上涨回测_{dates[-1]:%Y%m%d}.csv"
-        if rate_path.exists():
-            from .qlib_model import beats_pool
-            if not beats_pool(pd.read_csv(rate_path)):
-                qlib_note = "<p>验证或测试的前五收盘上涨率没有同时高于全体。下面仍按风险从低到高列出观察名单。</p>"
     other_top = merge_rankings(ranked_once, ["目标", "模型"])
     if not other_top.empty:
         other_top = sort_stable(other_top, "合并分").reset_index(drop=True)
@@ -538,32 +550,12 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
                 f"rel=\"noopener noreferrer\">{escape(str(item['name']))}</a> {item['code']}</td>"
                 f"<td>{item['close']:.2f}</td><td>{item['r1']:+.2%}</td><td>{item['r5']:+.2%}</td>"
                 f"<td>{item['支持条件数']}</td><td>{item['合并分']}</td><td>{win_text}</td>"
-                f"<td>{escape(str(item['风险']))}</td></tr>")
+                f"<td>{escape(str(item['风险']))}</td><td>{item['综合分']:.1f}</td></tr>")
         return ("<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘价</th>"
                 "<th>当日涨幅</th><th>近五日涨幅</th><th>支持模型数</th><th>合并分</th>"
-                f"<th>历史参考胜率</th><th>风险</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
+                f"<th>历史参考胜率</th><th>风险</th><th>综合分</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
 
-    qlib_block = ""
-    if qlib_top.empty and not qlib_note:
-        qlib_table = ""
-    elif qlib_top.empty:
-        qlib_table = "<p>这次没有算出 Qlib 上涨概率名单。</p>"
-        qlib_block = f"<h3>Qlib LightGBM + DoubleEnsemble</h3>{qlib_note}{qlib_table}"
-    else:
-        qlib_lines = []
-        for _, item in qlib_top.iterrows():
-            url = f"https://quote.eastmoney.com/{market_prefix(str(item['code']))}{item['code']}.html"
-            qlib_lines.append(
-                f"<tr><td>{int(item['排名'])}</td><td><a href=\"{url}\" target=\"_blank\" "
-                f"rel=\"noopener noreferrer\">{escape(str(item['name']))}</a> {item['code']}</td>"
-                f"<td>{item['close']:.2f}</td><td>{item['r1']:+.2%}</td><td>{item['r5']:+.2%}</td>"
-                f"<td>{item['预测概率']:.1%}</td><td>{escape(str(item['风险']))}</td></tr>")
-        qlib_table = ("<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘价</th>"
-                      "<th>当日涨幅</th><th>近五日涨幅</th><th>预测概率</th><th>风险</th>"
-                      f"</tr></thead><tbody>{''.join(qlib_lines)}</tbody></table></section>")
-        qlib_block = f"<h3>Qlib LightGBM + DoubleEnsemble</h3>{qlib_note}{qlib_table}"
     other_table = candidate_table(other_top, True)
-    qlib_top.to_csv(path.parent / f"Qlib合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
     other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
 
     def source_table(frame):
@@ -618,14 +610,14 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
 {link}
 <h2>候选前十</h2>
-<p>其他模型和量价条件的前十按名次积分合并后，风险低的放在前面；风险相同则当日涨跌幅绝对值更小的在前。
+<p>其他模型和量价条件的前十按名次积分合并后，再按风险、当日涨跌幅绝对值、近五日涨跌幅绝对值、支持模型数、合并分、历史参考胜率六项等权打分，综合分高的在前。
+每项先在这十只里换成 0 到 1：风险低记 1、中记 0.5、高记 0；涨跌幅绝对值越小越好；其余三项越大越好。
+综合分只用于当次名单内排序，分数会随候选变化，不能跨日期比较，也不是上涨概率。这次重排没有改变入选股票，也还没有用历史留出期验证能否提高收益。
 同一模型在强势和盈利下名单完全相同时只计一次。支持条件数越多，说明该股出现在更多来源名单中。
-风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率。
-Qlib LightGBM 与 DoubleEnsemble 的上涨概率名单写在合并前十下面，先取平均概率最高的十只，再按同样的风险顺序排列。</p>
+风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率。</p>
 <h3>其他模型与量价条件合并前十</h3>
 {other_table}
 {watch}
-{qlib_block}
 <h2>各模型前十</h2>
 <p>下面是合并前的原始名单。名次第 1 记 10 分，第 10 记 1 分。放量波动、短线反转、追涨在强势和盈利下名单相同，上面的合并只计一次。强势、盈利、收涨三份逻辑回归名单不同，分别计分。</p>
 {sources}

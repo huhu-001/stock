@@ -1,0 +1,32 @@
+On branch main-stock
+Your branch is up to date with 'origin/main-stock'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   README.md
+	modified:   output/hot_predict/Qlib合并前十_20261221.csv
+	modified:   output/hot_predict/Qlib模型观察_20261221.csv
+	modified:   output/hot_predict/其他条件合并前十_20261221.csv
+	modified:   output/hot_predict/次日上涨预测_20261222.html
+	modified:   output/hot_predict/盘中对比_20261221.csv
+	modified:   output/hot_predict/盘中明细_20261221.csv
+	modified:   output/hot_predict/盘中观察_20261221.csv
+	modified:   output/hot_predict/盘中观察_20261221.html
+	modified:   quant/hot_predict.py
+	modified:   quant/intraday_report.py
+	modified:   quant/qlib_model.py
+	modified:   tests/test_hot_predict.py
+	modified:   tests/test_intraday.py
+	modified:   tests/test_qlib_model.py
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	output/hot_predict/qlib_runs/496597031269188666/2379da749abc42829a42ed91a69d8dc4/
+	output/hot_predict/qlib_runs/496597031269188666/32d1902d248a48e2a412bf6b1f6417e1/
+	output/hot_predict/qlib_runs/496597031269188666/ab59e14f88f94c2593048eab5b7c3a3e/
+	output/hot_predict/qlib_runs/496597031269188666/cd2b6a0be07543ee9b20f92a1758ca63/
+	output/hot_predict/qlib_runs/496597031269188666/d45bbf24478e447f8fe9f6566fdb99b1/
+	output/hot_predict/qlib_runs/496597031269188666/d86c70251b4449538a0caec86f010e94/
+
+no changes added to commit (use "git add" and/or "git commit -a")

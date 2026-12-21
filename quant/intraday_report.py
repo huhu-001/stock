@@ -11,6 +11,23 @@ from .qlib_model import DOUBLE, QLIB_MODEL
 from .swing_report import spark
 
 
+def execution_summary(test_exec):
+    """Format held-out execution stats. Empty samples must not print nan."""
+    test_exec = test_exec or {}
+    try:
+        buys = int(test_exec.get("买入", 0) or 0)
+        win = float(test_exec.get("净胜率%", np.nan))
+        mean = float(test_exec.get("净均值%", np.nan))
+        draw = float(test_exec.get("平均回撤%", np.nan))
+    except (TypeError, ValueError):
+        buys, win, mean, draw = 0, np.nan, np.nan, np.nan
+    if buys <= 0 or not all(np.isfinite(value) for value in (win, mean, draw)):
+        return "三模型合并策略测试期无有效样本，胜率、均值和浮亏不作统计。"
+    return (f"三模型合并策略测试期在此规则下模拟买入 {buys} 笔，净胜率 "
+            f"{win:.1f}%，单笔净均值 {mean:+.2f}%，"
+            f"平均最深浮亏 {draw:.2f}%。这是历史模拟统计，无法保证下一笔结果。")
+
+
 def trade_gate_passed(execution):
     """Enable entry prices only when both held-out periods clear the basic gate."""
     for phase in ("验证", "测试"):
@@ -63,7 +80,7 @@ def model_watch_table(model_live, bars, direction_report=None):
         values = [f"{r.模型}前五收盘上涨 {r['入选收盘上涨%']:.1f}%，全体 {r['全体收盘上涨%']:.1f}%"
                   for _, r in test_rows.iterrows() if pd.notna(r["入选收盘上涨%"])]
         evidence = "；".join(values) if values else evidence
-    return f"""<h2>Qlib 收盘上涨模型</h2><p>LightGBM 与 DoubleEnsemble 先按平均上涨概率选出前十，再把风险低、当日涨跌幅更小的排到前面。
+    return f"""<h2>Qlib 收盘上涨模型</h2><p>LightGBM 与 DoubleEnsemble 先按平均上涨概率选出前十，再按风险、涨跌幅和预测概率等权综合分排列。
 不要求当天收涨，也不使用 0.5 分数线。
 输入包含近 1/3/5/20 日涨幅、当日量比、日内收盘位置、跳空、20 日高点突破、成交额、相对市场涨幅、MA5/MA20、近 5 日量比和市场上涨家数。
 测试期 {evidence}。表中的预测概率是两个模型的平均值，不是已经校准过的单股保证。</p>
@@ -109,9 +126,7 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
 <p>次日开盘相对报告收盘价在 −3% 至 +3%（含）才买。低于区间视为异常跳空不接，高于区间不追。
 买入后第 1 至第 3 个交易日内，止盈 +4%，止损 −3%，触发后退出；都未触发则第 3 日收盘退出。
 若同一天最高价和最低价同时触及止盈止损，回放按先止损处理。费用按往返 0.2%。</p>
-<p>三模型合并策略测试期在此规则下模拟买入 {test_exec.get('买入', 0)} 笔，净胜率
-{test_exec.get('净胜率%', float('nan')):.1f}%，单笔净均值 {test_exec.get('净均值%', float('nan')):+.2f}%，
-平均最深浮亏 {test_exec.get('平均回撤%', float('nan')):.2f}%。这是历史模拟统计，无法保证下一笔结果。</p>"""
+<p>{execution_summary(test_exec)}</p>"""
     if not trade_gate:
         execution_html += """<aside>买入门槛未通过：验证段和测试段必须同时达到净均值为正、净胜率高于 50%。
 当前结果未达到，因此名单仅供观察，报告不生成买入价带。</aside>"""
@@ -167,6 +182,14 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
 
 
 def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", use_qlib=False):
+    stamp = dates[-1].strftime("%Y%m%d")
+    watch_csv = out / f"盘中观察_{stamp}.csv"
+    if not use_qlib and watch_csv.exists():
+        existing = pd.read_csv(watch_csv)
+        if "规则" in existing.columns and (existing["规则"] == MERGED).any():
+            page = out / f"盘中观察_{stamp}.html"
+            print(f"未加 --qlib，保留已有三模型合并盘中报告 {page}")
+            return page
     prepared = prepare(bars, base, dates)
     summary, history, live, winner = evaluate(prepared, dates,
                                              watch_count=10 if news else 5,
@@ -191,7 +214,6 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", 
         from .news import review_live
         reviewed = review_live(out, bars, live, dates[-1], model)
     live = live.head(5)
-    stamp = dates[-1].strftime("%Y%m%d")
     keys = dict(date="信号日", code="代码", name="名称", close="收盘", r1="涨幅", r5="五日涨幅",
                 volume_ratio="量比", cap="开盘上限不含", breadth="五日市场上涨占比")
     future = dict(entry="模拟买价", target="模拟目标", buy_peak="当日最高涨幅", peak1="次日最高涨幅",

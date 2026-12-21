@@ -4,7 +4,7 @@ import pytest
 
 from quant import intraday as model
 from quant.hot_predict import COST, panel
-from quant.intraday_report import trade_gate_passed
+from quant.intraday_report import execution_summary, trade_gate_passed
 
 
 def test_trade_gate_requires_positive_results_in_both_held_out_periods():
@@ -14,6 +14,16 @@ def test_trade_gate_requires_positive_results_in_both_held_out_periods():
     assert not trade_gate_passed({"验证": good, "测试": {"净均值%": .1, "净胜率%": 50}})
     assert not trade_gate_passed({"验证": good})
     assert not trade_gate_passed({"验证": good, "测试": {"净均值%": float("nan"), "净胜率%": 60}})
+
+
+def test_execution_summary_names_an_empty_sample_instead_of_printing_nan():
+    text = execution_summary({})
+    assert "无有效样本" in text
+    assert "nan" not in text
+    filled = execution_summary({"买入": 276, "净胜率%": 40.942, "净均值%": -0.376, "平均回撤%": -3.421})
+    assert "276 笔" in filled
+    assert "40.9%" in filled
+    assert "nan" not in filled
 
 
 def example():

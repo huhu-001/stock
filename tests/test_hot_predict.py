@@ -114,6 +114,23 @@ def test_identical_target_lists_are_counted_once():
     assert merged.iloc[0].合并分 == 10
 
 
+def test_equal_weight_rank_does_not_put_low_risk_first_by_itself():
+    from quant.hot_predict import sort_stable
+    frame = pd.DataFrame({
+        "code": ["000001", "000002"],
+        "name": ["低风险弱分", "中风险高分"],
+        "r1": [-.08, .02],
+        "r5": [-.08, .03],
+        "支持条件数": [1, 3],
+        "合并分": [9, 20],
+        "支持条件平均测试净胜率%": [44.5, 48.0],
+        "风险": ["低", "中"],
+    })
+    ordered = sort_stable(frame, "合并分")
+    assert ordered.code.tolist() == ["000002", "000001"]
+    assert ordered.综合分.iloc[0] > ordered.综合分.iloc[1]
+
+
 def test_rank_merge_rewards_consensus_and_limits_to_ten():
     from quant.hot_predict import merge_rankings
     data = pd.DataFrame({

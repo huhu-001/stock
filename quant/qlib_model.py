@@ -53,7 +53,7 @@ def as_up_probability(score):
 
 
 def probability_list(sample, scores, count=10):
-    """全样本先按风险从低到高，同风险再按平均上涨概率从高到低。"""
+    """先取平均上涨概率最高的若干只，再按风险、涨跌幅和预测概率等权综合分排列。"""
     from .hot_predict import risk_label, sort_stable
     if sample is None or sample.empty or not scores:
         return pd.DataFrame()
