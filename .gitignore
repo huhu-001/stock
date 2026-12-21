@@ -9,6 +9,9 @@ output/**/*.pkl
 output/**/消息快照_*.json
 output/plotly.min.js
 output/hot_predict/qlib_runs/
+!output/hot_predict/*.csv
+!output/hot_predict/*.html
+!output/hot_predict/消息快照_*.json
 __pycache__/
 *.pyc
 .pytest_cache/

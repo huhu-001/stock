@@ -322,6 +322,44 @@ def test_fallback_sources_and_units(tmp_path, monkeypatch):
     assert ("tx", "sz000001") in calls
 
 
+def test_daily_appends_snapshot_when_kline_lags(tmp_path, monkeypatch):
+    """收盘后日线接口仍停在上一交易日时，用全市场快照补上最近收盘。"""
+    import types
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    friday = pd.Timestamp("2026-12-18")
+    close = datetime(2026, 12, 21, 15, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr("quant.timeutil.last_close_time", lambda dt=None: close)
+    monkeypatch.setattr("quant.data.last_close_time", lambda dt=None: close)
+    dates = pd.bdate_range(end=friday, periods=300)
+
+    def tx(**kw):
+        df = pd.DataFrame({"date": dates.date, "open": 10.0, "close": 11.70, "high": 11.80,
+                           "low": 11.70, "volume": 1e6, "turnover": 0.0074, "amount": 1e6 * 11.70})
+        df.index = pd.to_datetime(df["date"])
+        return df
+
+    def em(**kw):
+        raise ConnectionError("RemoteDisconnected")
+
+    fake = types.SimpleNamespace(stock_zh_a_hist=em, stock_zh_a_hist_tx=tx, stock_zh_a_daily=tx)
+    monkeypatch.setitem(sys.modules, "akshare", fake)
+    from quant.data import AKShareProvider
+    provider = AKShareProvider(cache_dir=str(tmp_path), history_days=400, retries=1, sources=["tencent"])
+    provider.spot = lambda: pd.DataFrame([{
+        "code": "000001", "name": "平安银行", "price": 11.77, "pct_chg": 0.598,
+        "open": 11.73, "high": 11.85, "low": 11.70, "prev_close": 11.70,
+        "volume": 1077668.12, "amount": 1270585915.0,
+    }])
+    bars = provider.daily("000001")
+    assert bars.index[-1] == pd.Timestamp("2026-12-21")
+    assert bars.close.iloc[-1] == pytest.approx(11.77)
+    assert bars.volume.iloc[-1] == pytest.approx(1077668.12)
+    again = provider.daily("000001")
+    assert again.index[-1] == pd.Timestamp("2026-12-21")
+
+
 def test_all_sources_fail_raises(tmp_path, monkeypatch):
     import types
 

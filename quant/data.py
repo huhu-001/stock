@@ -14,6 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Callable, Iterable
 
 import numpy as np
@@ -173,6 +174,8 @@ class AKShareProvider(BaseProvider):
                         if x in SOURCE_LABELS]
         self._fails: dict = {}     # 各源连续失败次数，超过阈值本次运行不再尝试
         self._used: dict = {}      # 各源成功次数
+        self._spot_rows = None
+        self._spot_lock = Lock()
 
     # -- helpers -------------------------------------------------------------
     def _call(self, fn, *args, **kwargs):
@@ -242,17 +245,74 @@ class AKShareProvider(BaseProvider):
                 df[c] = pd.to_numeric(df[c], errors="coerce")
         return df.reset_index(drop=True)
 
+    def _covers_last_close(self, df: pd.DataFrame) -> bool:
+        if df is None or df.empty:
+            return False
+        return pd.Timestamp(df.index[-1]).normalize() >= pd.Timestamp(last_close_time().date())
+
+    def _spot_table(self) -> pd.DataFrame:
+        if self._spot_rows is None:
+            with self._spot_lock:
+                if self._spot_rows is None:
+                    frame = self.spot().drop_duplicates("code", keep="last")
+                    self._spot_rows = frame.set_index("code")
+        return self._spot_rows
+
+    def _append_session_bar(self, df: pd.DataFrame | None, code: str) -> pd.DataFrame | None:
+        """日线接口尚未写入最近收盘时，用收盘后的全市场快照补上这一根。"""
+        if self._covers_last_close(df):
+            return df
+        table = self._spot_table()
+        if code not in table.index:
+            return df
+        row = table.loc[code]
+        if isinstance(row, pd.DataFrame):
+            row = row.iloc[-1]
+        price = pd.to_numeric(row.get("price"), errors="coerce")
+        volume = pd.to_numeric(row.get("volume"), errors="coerce")
+        if not (np.isfinite(price) and price > 0 and np.isfinite(volume) and volume > 0):
+            return df
+        day = pd.Timestamp(last_close_time().date())
+
+        def number(name, fallback=np.nan):
+            value = pd.to_numeric(row.get(name), errors="coerce")
+            return float(value) if np.isfinite(value) else fallback
+
+        bar = pd.DataFrame([{
+            "open": number("open", float(price)),
+            "close": float(price),
+            "high": number("high", float(price)),
+            "low": number("low", float(price)),
+            "volume": float(volume),
+            "amount": number("amount"),
+            "pct_chg": number("pct_chg"),
+            "turnover": number("turnover"),
+        }], index=pd.DatetimeIndex([day], name="date"))
+        out = bar if df is None or df.empty else pd.concat([df, bar])
+        out = out[~out.index.duplicated(keep="last")].sort_index()
+        if len(out) > 1 and not np.isfinite(out["pct_chg"].iloc[-1]):
+            out.loc[out.index[-1], "pct_chg"] = (out["close"].iloc[-1] / out["close"].iloc[-2] - 1) * 100
+        return out
+
     def daily(self, code: str, days: int | None = None) -> pd.DataFrame:
         code = norm_code(code)
         days = days or self.history_days
         path = self.cache / "daily" / f"{code}_{self.adjust or 'none'}.csv"
-        if self._fresh(path):
-            df = pd.read_csv(path, parse_dates=["date"], index_col="date")
-            if len(df) and df.index[0] <= pd.Timestamp(date.today() - timedelta(days=days - 30)):
-                return df
+        cached = None
+        if path.exists():
+            cached = pd.read_csv(path, parse_dates=["date"], index_col="date")
+            long_enough = len(cached) and cached.index[0] <= pd.Timestamp(date.today() - timedelta(days=days - 30))
+            if long_enough and self._covers_last_close(cached):
+                return cached
+            if long_enough:
+                updated = self._append_session_bar(cached, code)
+                if self._covers_last_close(updated):
+                    updated.to_csv(path)
+                    return updated
         end = date.today()
         start = end - timedelta(days=days)
         errors = []
+        stale = cached
         for src in self.sources:
             if self._fails.get(src, 0) >= 8:       # 该源已连续失败多次，跳过
                 continue
@@ -267,8 +327,14 @@ class AKShareProvider(BaseProvider):
                 errors.append(f"{SOURCE_LABELS[src]}: 无数据")
                 continue
             self._used[src] = self._used.get(src, 0) + 1
-            df.to_csv(path)
-            return df
+            stale = df
+            if self._covers_last_close(df):
+                df.to_csv(path)
+                return df
+        updated = self._append_session_bar(stale, code)
+        if self._covers_last_close(updated):
+            updated.to_csv(path)
+            return updated
         raise RuntimeError("；".join(errors) or "所有数据源都不可用")
 
     def _fetch(self, src: str, code: str, start, end) -> pd.DataFrame:
