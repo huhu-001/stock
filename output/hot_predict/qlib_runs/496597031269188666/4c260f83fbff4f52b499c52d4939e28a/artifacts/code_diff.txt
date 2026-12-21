@@ -1,0 +1,308 @@
+diff --git a/quant/intraday.py b/quant/intraday.py
+index 9d3d1f0..b03e223 100644
+--- a/quant/intraday.py
++++ b/quant/intraday.py
+@@ -14,6 +14,7 @@ INPUTS = FEATURES + ["distance", "range5", "range20", "rebound", "upper", "activ
+ RULES = ["近期振幅", "缩量回踩", "低位回升", "盘中触达", "回撤约束"]
+ POOL = "全部候选"
+ EXTRA = "市场分组"
++MERGED = "三模型合并"
+ FACTORS = ["KMID", "KLEN", "KLOW", "KUP", "KSFT"] + [
+     f"{name}{n}" for n in (5, 10, 20) for name in ("MA", "MAX", "MIN", "CNTP", "VMA", "RSV")]
+ 
+@@ -194,6 +195,92 @@ def stats(rows):
+             "最差单笔%": 100*pnl.min(), "综合分": 100*rows.utility.fillna(0).mean()}
+ 
+ 
++def merge_top_lists(sample, lists, count=5):
++    """三方前五采用等权 Borda 名次，名单缺席记零，避免模型分数尺度不可比。"""
++    votes = []
++    for name, frame in lists.items():
++        if frame is None or frame.empty:
++            continue
++        part = frame[["day", "code", "排名"]].copy()
++        part["票分"] = count + 1 - part["排名"].astype(float)
++        part["来源"] = name
++        votes.append(part[["day", "code", "来源", "票分"]])
++    if not votes:
++        raise ValueError("合并模型没有可用的单模型名单")
++    vote = pd.concat(votes, ignore_index=True)
++    score = vote.groupby(["day", "code"]).票分.sum()
++    all_rows = sample.set_index(["day", "code"], drop=False)
++    score = score.reindex(all_rows.index, fill_value=0)
++    chosen = picks(sample, pd.Series(score.to_numpy(), index=sample.index), count)
++    tally = vote.groupby(["day", "code"]).agg(模型数=("来源", "nunique"), 合并票分=("票分", "sum"))
++    meta = chosen.set_index(["day", "code"]).join(tally).fillna({"模型数": 0, "合并票分": 0})
++    chosen["模型数"] = meta.模型数.to_numpy()
++    chosen["合并票分"] = meta.合并票分.to_numpy()
++    return chosen
++
++
++def exit_replay(rows, bars, dates, gap_low=-.03, gap_high=.03,
++                stop_loss=.03, take_profit=.04, max_hold=3):
++    """开盘区间过滤后按日线模拟固定止盈止损。止损止盈同日触及时保守按止损先成交。"""
++    if rows.empty:
++        return {"买入": 0, "净胜率%": np.nan, "净均值%": np.nan, "平均回撤%": np.nan}, pd.DataFrame()
++    day_index = pd.Series(np.arange(len(dates)), index=pd.DatetimeIndex(dates))
++    lookup = bars.set_index(["code", "date"])[["open", "high", "low", "close"]]
++    trades = []
++    for row in rows.itertuples():
++        signal_date = pd.Timestamp(row.date)
++        day = int(day_index.loc[signal_date])
++        entry_date = pd.Timestamp(dates[day + 1]) if day + 1 < len(dates) else None
++        if entry_date is None or (row.code, entry_date) not in lookup.index:
++            continue
++        entrybar = lookup.loc[(row.code, entry_date)]
++        entry = float(entrybar.open)
++        gap = entry / float(row.close) - 1
++        if not np.isfinite(entry) or entry <= 0 or not gap_low <= gap <= gap_high:
++            continue
++        stop = np.floor(entry * (1-stop_loss) * 100 + 1e-8) / 100
++        target = np.ceil(entry * (1+take_profit) * 100 - 1e-8) / 100
++        exit_price, exit_day, reason, worst = np.nan, np.nan, "", 0.
++        for offset in range(max_hold):
++            idx = day + 1 + offset
++            if idx >= len(dates):
++                break
++            d = pd.Timestamp(dates[idx])
++            if (row.code, d) not in lookup.index:
++                break
++            bar = lookup.loc[(row.code, d)]
++            op, hi, lo, cl = map(float, bar)
++            worst = min(worst, lo / entry - 1)
++            if op <= stop:
++                exit_price, exit_day, reason = op, offset + 1, "跳空止损"
++                break
++            if op >= target:
++                exit_price, exit_day, reason = op, offset + 1, "跳空止盈"
++                break
++            hit_stop, hit_target = lo <= stop, hi >= target
++            if hit_stop and hit_target:
++                exit_price, exit_day, reason = stop, offset + 1, "同日双触发按止损"
++                break
++            if hit_stop:
++                exit_price, exit_day, reason = stop, offset + 1, "止损"
++                break
++            if hit_target:
++                exit_price, exit_day, reason = target, offset + 1, "止盈"
++                break
++            if offset == max_hold - 1:
++                exit_price, exit_day, reason = cl, offset + 1, "到期收盘"
++        if np.isfinite(exit_price):
++            trades.append({"代码": row.code, "信号日": signal_date, "开盘跳空": gap,
++                           "买入价": entry, "卖出价": exit_price, "持有日": exit_day,
++                           "退出原因": reason, "最深浮亏": worst,
++                           "净收益": exit_price / entry - 1 - COST})
++    t = pd.DataFrame(trades)
++    if t.empty:
++        return {"买入": 0, "净胜率%": np.nan, "净均值%": np.nan, "平均回撤%": np.nan}, t
++    return {"买入": len(t), "净胜率%": 100*(t.净收益 > 0).mean(),
++            "净均值%": 100*t.净收益.mean(), "平均回撤%": 100*t.最深浮亏.mean()}, t
++
++
+ def evaluate(f, dates, watch_count=5, qlib_dir=None):
+     last = len(dates) - 1
+     test = last - GAP - TEST + 1
+@@ -212,6 +299,9 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
+             scores = predict(train, sample, INPUTS + FACTORS, qlib_dir, GAP)
+             for name, score in scores.items():
+                 results[name] = picks(sample, score)
++            results[MERGED] = merge_top_lists(
++                sample, {EXTRA: results[EXTRA], **{name: results[name] for name in scores}}
++            )
+         for name, rows in {POOL: sample, **results}.items():
+             records.append(dict(阶段=label, 规则=name, 开始=dates[first], 结束=dates[first+size-1],
+                                 **stats(rows)))
+@@ -220,6 +310,16 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
+         if label == "验证":
+             winner = max((r for r in records if r["规则"] in RULES), key=lambda r: r["综合分"])["规则"]
+     # 单独记录追加实验的前五，只用于今后的逐日跟踪，不把它作为验证期赢家。
+-    live = rank_rules(f[f.day <= last-GAP], f[f.day == last], [EXTRA], count=watch_count)[EXTRA]
+-    live = live.assign(规则=EXTRA)
++    live_sample = f[f.day == last]
++    live = rank_rules(f[f.day <= last-GAP], live_sample, [EXTRA], count=watch_count)[EXTRA]
++    if qlib_dir is not None:
++        from .qlib_model import predict
++        train = f[f.day < last-GAP]
++        live_scores = predict(train, live_sample, INPUTS + FACTORS, qlib_dir, GAP)
++        live_lists = {EXTRA: live}
++        live_lists.update({name: picks(live_sample, score) for name, score in live_scores.items()})
++        live = merge_top_lists(live_sample, live_lists, count=watch_count)
++        live["规则"] = MERGED
++    else:
++        live = live.assign(规则=EXTRA)
+     return pd.DataFrame(records), pd.concat(history), live, winner
+diff --git a/quant/intraday_report.py b/quant/intraday_report.py
+index 712c384..9c2cfc4 100644
+--- a/quant/intraday_report.py
++++ b/quant/intraday_report.py
+@@ -1,8 +1,11 @@
+ """同一份盘后行情的盘中机会、持仓风险及逐笔回放。"""
+ from html import escape
+ 
++import pandas as pd
++
+ from .data import market_prefix
+-from .intraday import EXTRA, FACTORS, GAP, INPUTS, POOL, evaluate, prepare
++from .intraday import (EXTRA, FACTORS, GAP, INPUTS, MERGED, POOL, evaluate,
++                       exit_replay, prepare)
+ from .swing_report import spark
+ 
+ 
+@@ -38,7 +41,8 @@ def model_watch_table(model_live, bars):
+ 历史测试期单笔净均值为负，以下名单用于核对模型实际输出。</p>{''.join(groups)}"""
+ 
+ 
+-def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None, model_live=None):
++def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
++               model_live=None, execution=None):
+     test = summary[summary.阶段 == "测试"].set_index("规则")
+     valid = summary[summary.阶段 == "验证"].iloc[0]
+     chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
+@@ -46,9 +50,11 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+     for _, r in live.iterrows():
+         url = f"https://quote.eastmoney.com/{market_prefix(r.code)}{r.code}.html"
+         series = bars[bars.code == r.code].sort_values("date").close.tail(20)
++        low = round(float(r.close) * .97 + 1e-8, 2)
++        high = round(float(r.close) * 1.03 + 1e-8, 2)
+         cards.append(f"""<tr><td><a href="{url}" target="_blank" rel="noopener">{escape(r['name'])}</a>
+-<small>{r.code}</small></td><td>{r.close:.2f}</td><td>{r.r1:+.2%}</td><td>{r.r5:+.2%}</td>
+-<td>{r.volume_ratio:.2f}</td><td>&lt; {r.cap:.2f}</td><td>{spark(list(series))}</td></tr>""")
++<small>{r.code} · {int(r.get('模型数', 1))}/3 模型同选</small></td><td>{r.close:.2f}</td><td>{r.r1:+.2%}</td><td>{r.r5:+.2%}</td>
++<td>{r.volume_ratio:.2f}</td><td>{low:.2f}–{high:.2f}</td><td>{spark(list(series))}</td></tr>""")
+     matrix = []
+     for label, period, count in [("买入日 · 不可卖", "当日", "开盘成交"), ("首个可卖日", "次日", "次日有效"),
+                                  ("前 3 个可卖日", "三日", "三日有效"), ("前 5 个可卖日", "五日", "完整路径")]:
+@@ -59,6 +65,17 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+     extra = news_block(reviewed, stamp) if reviewed else ""
+     model_tables = model_watch_table(model_live, bars)
+     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
++    if MERGED in set(live.get("规则", [])):
++        heading = "三模型合并前五"
++    ex = execution or {}
++    test_exec = ex.get("测试", {})
++    execution_html = f"""<h2>执行规则与历史留出回放</h2>
++<p>次日开盘相对报告收盘价在 −3% 至 +3%（含）才买。低于区间视为异常跳空不接，高于区间不追。
++买入后第 1 至第 3 个交易日内，止盈 +4%，止损 −3%，触发后退出；都未触发则第 3 日收盘退出。
++若同一天最高价和最低价同时触及止盈止损，回放按先止损处理。费用按往返 0.2%。</p>
++<p>三模型合并策略测试期在此规则下模拟买入 {test_exec.get('买入', 0)} 笔，净胜率
++{test_exec.get('净胜率%', float('nan')):.1f}%，单笔净均值 {test_exec.get('净均值%', float('nan')):+.2f}%，
++平均最深浮亏 {test_exec.get('平均回撤%', float('nan')):.2f}%。这是历史模拟统计，无法保证下一笔结果。</p>"""
+     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1"><title>盘中观察 · {dates[-1]:%Y-%m-%d}</title>
+ <style>
+@@ -72,15 +89,16 @@ th{{background:#edf5f3;font-size:13px}}svg{{vertical-align:middle}}summary{{curs
+ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-top:14px;font-size:13px}}
+ </style></head><body>
+ <header><strong>HOT　/　沪深主板</strong><span>{dates[-1]:%Y.%m.%d} 收盘</span></header>
+-<h1>盘中上涨机会 · 仅作模拟跟踪</h1>
++<h1>盘中上涨机会 · 次日开盘计划</h1>
+ <aside>原先选出的「{winner}」在测试期单笔净均值 {chosen['单笔净均值%']:+.2f}%，同期候选池 {pool['单笔净均值%']:+.2f}%。
+ 下表「市场分组」是看过首轮结果后增加的实验，单笔净均值 {study['单笔净均值%']:+.2f}%，尚未独立验证。</aside>
+ {extra}
+ <h2>下个交易日 · {heading}</h2>
+-<p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。观察条件在收盘后固定。仅在次日开盘严格低于上限时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
+-<section><table><thead><tr><th>观察股</th><th>收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘条件 / 元</th><th>近 20 日</th></tr></thead>
++<p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。名单在收盘后固定。仅在次日开盘满足下方价格带时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
++<section><table><thead><tr><th>观察股</th><th>信号收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘可买范围 / 元</th><th>近 20 日</th></tr></thead>
+ <tbody>{''.join(cards)}</tbody></table></section>
+ {model_tables}
++{execution_html}
+ <h2>原量化规则 · 盘中最高价相对买入价涨了多少</h2>
+ <p>测试信号日 {study.开始:%Y-%m-%d} 至 {study.结束:%Y-%m-%d}。市场分组共 {study.信号} 个信号，模拟买入 {study.开盘成交} 笔。
+ 各期限按该段行情完整的笔数计算。三日、五日统计从首个可卖日起累计，排除买入日。</p>
+@@ -93,7 +111,8 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
+ <details><summary>验证期 · {valid.开始:%Y-%m-%d} 至 {valid.结束:%Y-%m-%d}，40 个信号日</summary>
+ {comparison(summary, winner, "验证")}</details>
+ <details open><summary>模拟成交和选模方法</summary>
+-<p>上限为信号收盘价的 102%，向下取整至分。盘中达到某个涨幅仅记事件。另做卖出模拟，从买入后首个交易日起挂买价上方 2% 的限价，向上取整至分。
++<p>原量价机会回放曾使用信号收盘价的 102% 作为开盘上限。此报告新增的实际执行规则改为开盘相对信号收盘 −3% 至 +3%，并回测止盈止损。
++原盘中触达统计仍为事后最高价事件。另有旧版卖出模拟，从买入后首个交易日起挂买价上方 2% 的限价，向上取整至分。
+ 日内最高严格超过限价才按限价与开盘价中较高者成交，未成交则第 5 个可卖日收盘估值。扣往返成本 0.2%。
+ 若无法判断日内高低顺序，按先到低点估计浮亏。日线无法确保实际成交。</p>
+ <p>首轮五种规则只按验证期综合分选一项。综合分奖励在 1、3、5 个可卖日内涨到 1% 和 2%，扣除深度浮亏惩罚，计入模拟净收益。
+@@ -109,6 +128,11 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+     summary, history, live, winner = evaluate(prepared, dates,
+                                              watch_count=10 if news else 5,
+                                              qlib_dir=out / "qlib_runs" if use_qlib else None)
++    execution, strategy_trades = {}, {}
++    if use_qlib:
++        for phase in ("验证", "测试"):
++            selected = history[(history.阶段 == phase) & (history.规则 == MERGED)]
++            execution[phase], strategy_trades[phase] = exit_replay(selected, bars, dates)
+     model_live = None
+     if use_qlib:
+         from .qlib_model import predict, rank_live
+@@ -135,10 +159,21 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+         model_cols = ["模型", "排名", *keys, "score"]
+         files["Qlib模型观察"] = model_live[model_cols].rename(
+             columns={**keys, "score": "预测排序分"})
++    if execution:
++        files["合并模型执行回测"] = pd.DataFrame([
++            {"阶段": phase, "规则": "开盘跳空[-3%,+3%] / 止盈4% / 止损3% / 最多3日", **metrics}
++            for phase, metrics in execution.items()
++        ])
++        trades = pd.concat([t.assign(阶段=phase) for phase, t in strategy_trades.items()
++                            if not t.empty], ignore_index=True) if any(
++                                not t.empty for t in strategy_trades.values()) else pd.DataFrame()
++        if not trades.empty:
++            files["合并模型逐笔执行"] = trades
+     for name, frame in files.items():
+         frame.to_csv(out / f"{name}_{stamp}.csv", encoding="utf-8-sig", index=False)
+     page = out / f"盘中观察_{stamp}.html"
+-    write_page(page, summary, live, winner, bars, dates, legacy, model_live=model_live)
++    write_page(page, summary, live, winner, bars, dates, legacy,
++               model_live=model_live, execution=execution)
+     test = summary[(summary.阶段 == "测试") & (summary.规则 == EXTRA)].iloc[0]
+     print(f"盘中观察 · 追加实验，首个可卖日曾涨 2% 占 {test['次日达2%']:.1f}%，"
+           f"模拟单笔净均值 {test['单笔净均值%']:+.2f}%，仅供跟踪。")
+@@ -146,7 +181,7 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+     if reviewed:
+         combined = out / f"消息观察_{stamp}.html"
+         write_page(combined, summary, reviewed[0].head(5), winner, bars, dates, legacy,
+-                   reviewed, model_live)
++                   reviewed, model_live, execution)
+         print(combined)
+     return page
+ 
+diff --git a/tests/test_intraday.py b/tests/test_intraday.py
+index f5d5e0e..d13237a 100644
+--- a/tests/test_intraday.py
++++ b/tests/test_intraday.py
+@@ -42,6 +42,36 @@ def test_entry_limit_halt_and_limit_down():
+     assert result.peak5 == pytest.approx(.01)
+ 
+ 
++def test_three_model_borda_merge_rewards_consensus():
++    sample = pd.DataFrame({"day": [1]*6, "code": list("abcdef"),
++                           "close": [10.]*6, "score": [6, 5, 4, 3, 2, 1]})
++    a = model.picks(sample, pd.Series([6, 5, 4, 3, 2, 1]), count=3)
++    b = model.picks(sample, pd.Series([5, 6, 4, 2, 3, 1]), count=3)
++    c = model.picks(sample, pd.Series([5, 4, 6, 3, 2, 1]), count=3)
++    merged = model.merge_top_lists(sample, {"现有推荐": a, "LightGBM": b,
++                                            "DoubleEnsemble": c}, count=3)
++    assert merged.iloc[0].code == "a"
++    assert merged.iloc[0].模型数 == 3
++    assert len(merged) == 3
++
++
++def test_exit_replay_gap_take_profit_and_conservative_double_touch():
++    dates = pd.bdate_range("2025-01-01", periods=5)
++    rows = pd.DataFrame({"code": ["A", "B"], "date": [dates[0]]*2,
++                         "close": [10., 10.]})
++    bars = pd.DataFrame([
++        ["A", dates[1], 10., 10.1, 9.9, 10.],
++        ["A", dates[2], 10., 10.5, 9.9, 10.4],
++        ["B", dates[1], 10., 10.1, 9.9, 10.],
++        ["B", dates[2], 10., 10.5, 9.6, 10.1],
++    ], columns=["code", "date", "open", "high", "low", "close"])
++    stats, trades = model.exit_replay(rows, bars, dates)
++    assert stats["买入"] == 2
++    assert trades.set_index("代码").loc["A", "退出原因"] == "止盈"
++    assert trades.set_index("代码").loc["B", "退出原因"] == "同日双触发按止损"
++    assert trades.set_index("代码").loc["B", "净收益"] < 0
++
++
+ def test_walk_forward_and_feature_cutoff(monkeypatch):
+     rng = np.random.default_rng(10)
+     dates = pd.bdate_range("2025-01-01", periods=245)

@@ -1,0 +1,320 @@
+diff --git a/README.md b/README.md
+index 3e3761e..c75141f 100644
+--- a/README.md
++++ b/README.md
+@@ -55,7 +55,7 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
+ .venv-qlib/bin/python main.py hot_predict --refresh --qlib --news
+ ```
+ 
+-- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 预测下一交易日收盘是否高于信号日收盘。标签只用到下一交易日收盘。两个模型按分数取前五，不要求当天收涨，也不使用 0.5 分数线。验证和测试的前五收盘上涨率都高于全体时，才把名单写入 `Qlib模型观察_信号日.csv`，否则该文件只有表头。对照结果写入 `Qlib收盘上涨回测_信号日.csv`。
++- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 预测下一交易日收盘是否高于信号日收盘。标签只用到下一交易日收盘。两个模型给出下一交易日收盘上涨概率，按平均概率从高到低写入 `Qlib模型观察_信号日.csv`，不要求当天收涨，也不使用 0.5 分数线。验证和测试的前五收盘上涨率写在 `Qlib收盘上涨回测_信号日.csv`。
+ - `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
+ 
+ 运行完成后打开 `output/hot_predict/盘中观察_YYYYMMDD.html`。其中 `YYYYMMDD` 是最近一个有完整日线的信号日。建议在收盘后运行脚本，次日开盘只按报告中的价格带执行人工复核，不在开盘高开超过 3% 时追买。
+@@ -257,7 +257,7 @@ python3 main.py factors --min-n 5    # 判定有效的最小命中数（默认 3
+ 
+ ### 收盘后预测
+ 
+-交易日收盘后运行以下命令。加上 `--qlib` 时，用下一交易日收盘是否上涨训练 Qlib LightGBM 与 DoubleEnsemble。两个模型在验证和测试都高于全体时，名单写进次日观察页的第一张表。
++交易日收盘后运行以下命令。加上 `--qlib` 时，用下一交易日收盘是否上涨训练 Qlib LightGBM 与 DoubleEnsemble，并按预测概率把名单写进次日观察页最上面的单独列表。
+ 
+ ```bash
+ cd /Users/huhu/claude-workspace/stock
+diff --git a/quant/hot_predict.py b/quant/hot_predict.py
+index da423c2..3553968 100644
+--- a/quant/hot_predict.py
++++ b/quant/hot_predict.py
+@@ -347,6 +347,19 @@ def risk_label(row, sample):
+     return "高" if count >= 2 else "中" if count == 1 else "低"
+ 
+ 
++def sort_stable(frame, score_col):
++    """风险低的在前；同风险时当日涨跌幅更小的在前；再按原分数从高到低。"""
++    if frame is None or frame.empty:
++        return frame
++    ordered = frame.copy()
++    ordered["_risk"] = ordered["风险"].map({"低": 0, "中": 1, "高": 2}).fillna(3)
++    ordered["_move"] = ordered["r1"].abs()
++    ordered = ordered.sort_values(
++        ["_risk", "_move", score_col, "code"],
++        ascending=[True, True, False, True])
++    return ordered.drop(columns=["_risk", "_move"])
++
++
+ def all_model_live(df, dates, report, count=10):
+     """Rank the top N for every baseline model and objective, without the trade gate."""
+     end = len(dates) - 1
+@@ -490,25 +503,30 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
+     compare = table_rows("验证")
+     held = table_rows("测试")
+     ranked_once = unique_model_lists(all_ranked)
+-    qlib_rows = pd.DataFrame()
++    qlib_top = pd.DataFrame()
++    qlib_note = ""
+     if intraday is not None:
+         qlib_csv = Path(intraday).parent / f"Qlib模型观察_{dates[-1]:%Y%m%d}.csv"
+         if qlib_csv.exists():
+-            qlib_rows = pd.read_csv(qlib_csv, dtype={"代码": str}).rename(columns={
++            qlib_top = pd.read_csv(qlib_csv, dtype={"代码": str}).rename(columns={
+                 "代码": "code", "名称": "name", "收盘": "close", "涨幅": "r1",
+-                "五日涨幅": "r5", "预测排序分": "score"})
+-            qlib_rows["目标"] = "下一交易日收盘上涨"
+-            rate_path = qlib_csv.with_name(f"Qlib收盘上涨回测_{dates[-1]:%Y%m%d}.csv")
+-            rates = {}
+-            if rate_path.exists():
+-                rates = pd.read_csv(rate_path)
+-                rates = rates[rates.阶段 == "测试"].set_index("模型")["入选收盘上涨%"].to_dict()
+-            qlib_rows["测试净胜率%"] = qlib_rows["模型"].map(rates) if "模型" in qlib_rows else np.nan
+-            qlib_rows["支持条件平均测试净胜率%"] = qlib_rows["测试净胜率%"]
+-            if "排名" in qlib_rows:
+-                qlib_rows["排名"] = pd.to_numeric(qlib_rows["排名"])
+-    qlib_top = merge_rankings(qlib_rows, ["模型"])
++                "五日涨幅": "r5"})
++            if "预测概率" in qlib_top.columns and not qlib_top.empty:
++                qlib_top["预测概率"] = pd.to_numeric(qlib_top["预测概率"], errors="coerce")
++                qlib_top = qlib_top[np.isfinite(qlib_top["预测概率"])]
++                qlib_top = sort_stable(qlib_top, "预测概率").head(10).reset_index(drop=True)
++                qlib_top["排名"] = np.arange(1, len(qlib_top) + 1)
++            else:
++                qlib_top = pd.DataFrame()
++        rate_path = Path(intraday).parent / f"Qlib收盘上涨回测_{dates[-1]:%Y%m%d}.csv"
++        if rate_path.exists():
++            from .qlib_model import beats_pool
++            if not beats_pool(pd.read_csv(rate_path)):
++                qlib_note = "<p>验证或测试的前五收盘上涨率没有同时高于全体。下面仍按风险从低到高列出观察名单。</p>"
+     other_top = merge_rankings(ranked_once, ["目标", "模型"])
++    if not other_top.empty:
++        other_top = sort_stable(other_top, "合并分").reset_index(drop=True)
++        other_top["排名"] = np.arange(1, len(other_top) + 1)
+ 
+     def candidate_table(frame, show_win_rate):
+         lines = []
+@@ -525,8 +543,20 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
+                 "<th>当日涨幅</th><th>近五日涨幅</th><th>支持模型数</th><th>合并分</th>"
+                 f"<th>历史参考胜率</th><th>风险</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
+ 
+-    qlib_table = candidate_table(qlib_top, True) if not qlib_top.empty else (
+-        "<p>验证或测试的前五收盘上涨率没有同时高于全体，Qlib 名单留空。</p>")
++    if qlib_top.empty:
++        qlib_table = "<p>这次没有算出 Qlib 上涨概率名单。</p>"
++    else:
++        qlib_lines = []
++        for _, item in qlib_top.iterrows():
++            url = f"https://quote.eastmoney.com/{market_prefix(str(item['code']))}{item['code']}.html"
++            qlib_lines.append(
++                f"<tr><td>{int(item['排名'])}</td><td><a href=\"{url}\" target=\"_blank\" "
++                f"rel=\"noopener noreferrer\">{escape(str(item['name']))}</a> {item['code']}</td>"
++                f"<td>{item['close']:.2f}</td><td>{item['r1']:+.2%}</td><td>{item['r5']:+.2%}</td>"
++                f"<td>{item['预测概率']:.1%}</td><td>{escape(str(item['风险']))}</td></tr>")
++        qlib_table = ("<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘价</th>"
++                      "<th>当日涨幅</th><th>近五日涨幅</th><th>预测概率</th><th>风险</th>"
++                      f"</tr></thead><tbody>{''.join(qlib_lines)}</tbody></table></section>")
+     other_table = candidate_table(other_top, True)
+     qlib_top.to_csv(path.parent / f"Qlib合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+     other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+@@ -583,11 +613,12 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
+ <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
+ {link}
+ <h2>候选前十</h2>
+-<p>表一在 Qlib 两个模型的验证和测试都高于全体收盘上涨率时，才按名次积分合并。目标是下一交易日收盘高于信号日收盘。
+-表二将其他模型和量价条件的前十按名次积分合并。同一模型在强势和盈利下名单完全相同时只计一次。
+-支持条件数越多，说明该股出现在更多来源名单中。风险标签只是行情特征提示，不是上涨概率。
+-Qlib 表的历史参考胜率是前五名在测试期收盘上涨的比例。其他模型表的历史参考胜率是对应规则在测试期的净胜率。</p>
+-<h3>Qlib LightGBM + DoubleEnsemble 合并前十</h3>
++<p>表一是 Qlib LightGBM 与 DoubleEnsemble 按预测概率选出的前十。表二是其他模型和量价条件按名次积分选出的前十。
++两张表选出后，都把风险低的放在前面；风险相同则当日涨跌幅绝对值更小的在前。
++同一模型在强势和盈利下名单完全相同时只计一次。支持条件数越多，说明该股出现在更多来源名单中。
++风险标签只是行情特征提示，不是上涨概率。表一的预测概率是两个模型的平均值。表二的历史参考胜率是对应规则在测试期的净胜率。</p>
++<h3>Qlib LightGBM + DoubleEnsemble</h3>
++{qlib_note}
+ {qlib_table}
+ <h3>其他模型与量价条件合并前十</h3>
+ {other_table}
+diff --git a/quant/intraday_report.py b/quant/intraday_report.py
+index 11eba87..ce05a61 100644
+--- a/quant/intraday_report.py
++++ b/quant/intraday_report.py
+@@ -7,6 +7,7 @@ import pandas as pd
+ from .data import market_prefix
+ from .intraday import (EXTRA, GAP, MERGED, POOL, QLIB_FEATURES, evaluate,
+                        exit_replay, prepare)
++from .qlib_model import DOUBLE, QLIB_MODEL
+ from .swing_report import spark
+ 
+ 
+@@ -44,24 +45,17 @@ def model_watch_table(model_live, bars, direction_report=None):
+     if model_live is None:
+         return ""
+     if model_live.empty:
+-        return """<h2>Qlib 收盘上涨模型</h2><p>验证或测试的前五收盘上涨率没有高于全体，名单保持空白。</p>"""
+-    merged = []
+-    for code, frame in model_live.groupby("code", sort=False):
+-        row = frame.sort_values("排名").iloc[0].copy()
+-        row["合并分"] = sum(11 - int(rank) for rank in frame.排名)
+-        row["支持模型"] = "、".join(frame.模型.astype(str).drop_duplicates())
+-        row["模型数"] = frame.模型.nunique()
+-        merged.append(row)
+-    merged = pd.DataFrame(merged).sort_values(
+-        ["合并分", "模型数", "code"], ascending=[False, False, True]).head(10)
++        return """<h2>Qlib 收盘上涨模型</h2><p>这次没有算出 Qlib 上涨概率名单。</p>"""
++    from .hot_predict import sort_stable
++    ordered = sort_stable(model_live, "预测概率").head(10)
+     rows = []
+-    for rank, (_, row) in enumerate(merged.iterrows(), 1):
++    for rank, (_, row) in enumerate(ordered.iterrows(), 1):
+         url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
+         series = bars[bars.code == row.code].sort_values("date").close.tail(20)
+-        rows.append(f"""<tr><td>{rank}</td><td>{escape(row['支持模型'])}</td><td>{row['模型数']}</td>
++        rows.append(f"""<tr><td>{rank}</td>
+ <td><a href="{url}" target="_blank" rel="noopener">{escape(row['name'])}</a><small>{row.code}</small></td>
+-<td>{row.close:.2f}</td><td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td>
+-<td>{row['合并分']}</td><td>{row.风险}</td><td>{spark(list(series))}</td></tr>""")
++<td>{row.close:.2f}</td><td>{row.r1:+.2%}</td><td>{row['预测概率']:.1%}</td>
++<td>{row.风险}</td><td>{spark(list(series))}</td></tr>""")
+     test_rows = (direction_report[direction_report.阶段 == "测试"]
+                  if direction_report is not None and not direction_report.empty else pd.DataFrame())
+     evidence = "测试期没有可对照的收盘结果。"
+@@ -69,12 +63,12 @@ def model_watch_table(model_live, bars, direction_report=None):
+         values = [f"{r.模型}前五收盘上涨 {r['入选收盘上涨%']:.1f}%，全体 {r['全体收盘上涨%']:.1f}%"
+                   for _, r in test_rows.iterrows() if pd.notna(r["入选收盘上涨%"])]
+         evidence = "；".join(values) if values else evidence
+-    return f"""<h2>Qlib 收盘上涨模型</h2><p>LightGBM 与 DoubleEnsemble 按分数合并，不要求当天收涨，也不使用 0.5 分数线。
+-预测目标是下一交易日收盘高于信号日收盘。两个模型在验证和测试都高于全体时才列出股票。
++    return f"""<h2>Qlib 收盘上涨模型</h2><p>LightGBM 与 DoubleEnsemble 先按平均上涨概率选出前十，再把风险低、当日涨跌幅更小的排到前面。
++不要求当天收涨，也不使用 0.5 分数线。
+ 输入包含近 1/3/5/20 日涨幅、当日量比、日内收盘位置、跳空、20 日高点突破、成交额、相对市场涨幅、MA5/MA20、近 5 日量比和市场上涨家数。
+-测试期 {evidence}。这是前五名的历史收盘上涨比例，不是单只股票的上涨概率。</p>
+-<section><table><thead><tr><th>排名</th><th>支持模型</th><th>模型数</th><th>股票</th><th>收盘</th><th>今日涨幅</th>
+-<th>量比</th><th>合并分</th><th>风险</th><th>近 20 日</th></tr></thead>
++测试期 {evidence}。表中的预测概率是两个模型的平均值，不是已经校准过的单股保证。</p>
++<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘</th><th>今日涨幅</th>
++<th>预测概率</th><th>风险</th><th>近 20 日</th></tr></thead>
+ <tbody>{''.join(rows)}</tbody></table></section>"""
+ 
+ 
+@@ -186,13 +180,12 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+             execution[phase], strategy_trades[phase] = exit_replay(selected, bars, dates)
+     model_live = None
+     if use_qlib:
+-        from .qlib_model import predict, rank_live
++        from .qlib_model import predict, probability_list
+         last = len(dates) - 1
+         train = prepared[prepared.day < last-GAP]
+         sample = prepared[prepared.day == last]
+         scores = predict(train, sample, QLIB_FEATURES, out / "qlib_runs", GAP)
+-        from .qlib_model import beats_pool
+-        model_live = rank_live(sample, scores) if beats_pool(direction_report) else pd.DataFrame()
++        model_live = probability_list(sample, scores)
+     reviewed = None
+     if news:
+         from .news import review_live
+@@ -210,12 +203,12 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+     files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
+              "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
+     if model_live is not None:
+-        model_cols = ["模型", "排名", *keys, "预测排序分", "风险"]
++        model_cols = ["排名", *keys, "预测概率", QLIB_MODEL, DOUBLE, "风险"]
+         files["Qlib模型观察"] = (model_live[model_cols].rename(columns=keys)
+                                if not model_live.empty else pd.DataFrame(columns=[
+-                                   "模型", "排名", "信号日", "代码", "名称", "收盘", "涨幅",
++                                   "排名", "信号日", "代码", "名称", "收盘", "涨幅",
+                                    "五日涨幅", "量比", "开盘上限不含", "五日市场上涨占比",
+-                                   "预测排序分", "风险"]))
++                                   "预测概率", QLIB_MODEL, DOUBLE, "风险"]))
+     if execution:
+         files["合并模型执行回测"] = pd.DataFrame([
+             {"阶段": phase, "规则": "开盘跳空[-3%,+3%] / 止盈4% / 止损3% / 最多3日", **metrics}
+diff --git a/quant/qlib_model.py b/quant/qlib_model.py
+index da5439e..6080cbe 100644
+--- a/quant/qlib_model.py
++++ b/quant/qlib_model.py
+@@ -43,6 +43,36 @@ def rank_live(sample, scores, count=10):
+     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+ 
+ 
++def as_up_probability(score):
++    """把模型分数收成上涨概率。LightGBM 二分类本身在 0 到 1；回归分数越界时截到这个区间。"""
++    values = pd.to_numeric(pd.Series(score), errors="coerce")
++    finite = values[np.isfinite(values)]
++    if not finite.empty and (finite.min() < 0 or finite.max() > 1):
++        values = values.clip(0, 1)
++    return values
++
++
++def probability_list(sample, scores, count=10):
++    """全样本先按风险从低到高，同风险再按平均上涨概率从高到低。"""
++    from .hot_predict import risk_label, sort_stable
++    if sample is None or sample.empty or not scores:
++        return pd.DataFrame()
++    frame = sample.copy()
++    columns = []
++    for name, score in scores.items():
++        frame[name] = as_up_probability(pd.Series(score).reindex(sample.index)).to_numpy()
++        columns.append(name)
++    frame["预测概率"] = frame[columns].mean(axis=1)
++    frame = frame[np.isfinite(frame["预测概率"])]
++    if frame.empty:
++        return pd.DataFrame()
++    frame = frame.sort_values(["预测概率", "code"], ascending=[False, True]).head(count)
++    frame["风险"] = [risk_label(row, sample) for _, row in frame.iterrows()]
++    frame = sort_stable(frame, "预测概率")
++    frame["排名"] = np.arange(1, len(frame) + 1)
++    return frame.reset_index(drop=True)
++
++
+ def beats_pool(report):
+     """两个模型在验证和测试里，前五收盘上涨率都要高于全体。"""
+     if report is None or len(report) == 0:
+diff --git a/tests/test_qlib_model.py b/tests/test_qlib_model.py
+index 058b3ee..684655c 100644
+--- a/tests/test_qlib_model.py
++++ b/tests/test_qlib_model.py
+@@ -1,7 +1,7 @@
+ import pandas as pd
+ import pytest
+ 
+-from quant.qlib_model import beats_pool, rank_live, split_history
++from quant.qlib_model import beats_pool, probability_list, rank_live, split_history
+ 
+ 
+ def sample_history():
+@@ -50,6 +50,39 @@ def test_qlib_rank_keeps_a_down_day_when_its_score_is_highest():
+     assert result.code.iloc[0] == "000001"
+ 
+ 
++def test_qlib_probability_list_puts_the_highest_average_first():
++    sample = pd.DataFrame({
++        "day": [1, 1, 1], "code": ["000001", "000002", "000003"],
++        "r1": [.01, -.02, .03], "r5": [.02, -.01, .04],
++        "volume_ratio": [1.1, .8, 1.4], "position": [.6, .3, .7],
++        "gap": [0., -.01, .01], "ma_gap": [.01, -.02, .02],
++    })
++    scores = {
++        "Qlib LightGBM": pd.Series([.40, .70, .55], index=sample.index),
++        "DoubleEnsemble": pd.Series([.50, .62, .80], index=sample.index),
++    }
++    result = probability_list(sample, scores, count=2)
++    assert result.code.tolist() == ["000002", "000003"]
++    assert result.预测概率.min() > .45
++    assert result.r1.abs().is_monotonic_increasing
++
++
++def test_qlib_probability_list_puts_lower_risk_first():
++    sample = pd.DataFrame({
++        "day": [1, 1], "code": ["000001", "000002"],
++        "r1": [.08, .01], "r5": [-.12, .01],
++        "volume_ratio": [1.1, 1.0], "position": [.6, .6],
++        "gap": [0., 0.], "ma_gap": [.01, .01], "volatility": [.02, .02],
++    })
++    scores = {
++        "Qlib LightGBM": pd.Series([.80, .40], index=sample.index),
++        "DoubleEnsemble": pd.Series([.80, .40], index=sample.index),
++    }
++    result = probability_list(sample, scores, count=2)
++    assert result.code.tolist() == ["000002", "000001"]
++    assert result.风险.tolist() == ["低", "高"]
++
++
+ def test_qlib_list_requires_both_models_to_beat_the_pool():
+     rows = []
+     for phase in ("验证", "测试"):

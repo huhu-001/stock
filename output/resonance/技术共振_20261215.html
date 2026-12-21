@@ -1,0 +1,131 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>技术共振 · 2026-12-15</title>
+<style>body{max-width:1060px;margin:auto;padding:28px 5%;font:15px/1.7 system-ui;color:#193032;
+font-variant-numeric:tabular-nums}header,.stock{display:flex;gap:15px;align-items:center}
+header{justify-content:space-between;color:#116a61;border-bottom:3px solid;padding-bottom:12px}
+h1{font-size:26px;margin-bottom:5px}h2{font-size:19px}small{display:block;color:#577072}
+article{display:grid;grid-template-columns:1.1fr 1.1fr 1.9fr 137px;align-items:center;gap:8px;
+border-bottom:1px solid #d8e4e1;padding:16px 0}a{color:#145a88;font-size:18px;font-weight:650}
+details{grid-column:1/-1;color:#496368;font-size:13px}summary{cursor:pointer}b{color:#10877a}
+aside{background:#fff4df;border-left:3px solid #b27625;padding:10px 14px}
+section{overflow:auto}table{width:100%;border-collapse:collapse}td,th{white-space:nowrap;
+text-align:right;padding:9px;border-bottom:1px solid #dae6e3}thead,tbody tr:last-child{background:#eaf5f2}
+footer{font-size:13px;color:#536970;margin-top:14px}
+@media(max-width:800px){article{grid-template-columns:1fr 1fr}article>div:nth-child(3){grid-column:1/-1}
+article>div:nth-child(4){grid-column:2;grid-row:1}article>div:nth-child(2){grid-column:1/-1}}</style>
+</head><body><header><b>技术共振　/　沪深主板</b><span>2026.12.15 收盘</span></header>
+<h1>空仓观察</h1>
+<aside>前段 去掉最大盈利后均值未转正，前段 成本加倍后均值未转正</aside>
+<h2>调整版 · 限价模拟</h2>
+<p>按净收益预测与下行风险排序。前段 06/05 至 08/28，
+近段 09/08 至 12/08。两段均已用于研究，仍缺独立验证。</p>
+<section><table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>信号</th>
+      <th>成交</th>
+      <th>有效</th>
+      <th>成交日</th>
+      <th>退出受限</th>
+      <th>胜率%</th>
+      <th>净均值%</th>
+      <th>中位%</th>
+      <th>最差%</th>
+      <th>剔除最大盈利后%</th>
+      <th>成本加倍%</th>
+      <th>区间下界%</th>
+      <th>区间上界%</th>
+      <th>同名单开盘买%</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>前段</th>
+      <td>265</td>
+      <td>69</td>
+      <td>69</td>
+      <td>36</td>
+      <td>0</td>
+      <td>50.725</td>
+      <td>0.191</td>
+      <td>0.001</td>
+      <td>-7.280</td>
+      <td>-0.091</td>
+      <td>-0.009</td>
+      <td>-0.715</td>
+      <td>1.256</td>
+      <td>0.032</td>
+    </tr>
+    <tr>
+      <th>近段</th>
+      <td>300</td>
+      <td>40</td>
+      <td>40</td>
+      <td>28</td>
+      <td>0</td>
+      <td>57.500</td>
+      <td>0.252</td>
+      <td>0.133</td>
+      <td>-5.747</td>
+      <td>0.043</td>
+      <td>0.052</td>
+      <td>-0.433</td>
+      <td>1.043</td>
+      <td>-0.302</td>
+    </tr>
+  </tbody>
+</table></section>
+<p>模拟在次日开盘前设置信号收盘价的 98% 为上限，向下取整至分。最低价严格低于限价才计成交，
+取开盘价和限价中较低者。买入后下一交易日按收盘估值。往返成本 0.2%，加倍为 0.4%。
+同名单开盘买按全部可估值信号计算。均值区间按有成交的信号日整组重抽样 10000 次，取 2.5% 和 97.5% 分位，
+未校正跨日相关性或参数选择。表中为限价策略历史模拟，空仓规则仅用于当期名单。</p>
+<h2>原版开盘买对照 · 2026-09-08 至 2026-12-08</h2>
+<section><table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>信号</th>
+      <th>有效</th>
+      <th>次日收涨%</th>
+      <th>可卖日盈利占比%</th>
+      <th>平均最深浮亏%</th>
+      <th>第2日均值%</th>
+      <th>第5日均值%</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>基础池</th>
+      <td>89561</td>
+      <td>89402</td>
+      <td>42.68</td>
+      <td>41.88</td>
+      <td>-5.83</td>
+      <td>-0.50</td>
+      <td>-1.20</td>
+    </tr>
+    <tr>
+      <th>共振候选</th>
+      <td>8071</td>
+      <td>8059</td>
+      <td>40.69</td>
+      <td>40.32</td>
+      <td>-4.42</td>
+      <td>-0.38</td>
+      <td>-1.32</td>
+    </tr>
+    <tr>
+      <th>模型前五</th>
+      <td>300</td>
+      <td>300</td>
+      <td>45.00</td>
+      <td>44.25</td>
+      <td>-3.44</td>
+      <td>-0.22</td>
+      <td>-0.59</td>
+    </tr>
+  </tbody>
+</table></section><footer>次日收涨比较两个收盘价。其他指标以次日开盘模拟买入，开盘涨幅达到 9.8% 或行情不完整的记录不纳入交易估值。
+可卖日盈利占比为第 2 至 5 日收盘扣除 0.2% 成本后为正的比例。平均最深浮亏按每笔买入后五日内最低价计算。
+观察期不规定卖出日，跌停按市价估值。信号可重叠，不代表账户收益。行业及大单只供当日核对，不计分。当前主板股票池存在幸存者偏差。</footer></body></html>

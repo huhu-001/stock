@@ -1,0 +1,180 @@
+diff --git a/README.md b/README.md
+index d1d426c..03e8bd1 100644
+--- a/README.md
++++ b/README.md
+@@ -54,7 +54,7 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
+ .venv-qlib/bin/python main.py hot_predict --qlib --news
+ ```
+ 
+-- `--qlib` 通过 Qlib 的 `DatasetH` 和 `LGBModel`、`DEnsembleModel` 拟合模拟净收益。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。追加实验会出现在盘中对比及明细，训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
++- `--qlib` 通过 Qlib 的 `DatasetH` 和 `LGBModel`、`DEnsembleModel` 拟合模拟净收益。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。盘中报告增加两模型各自的当日独立前五名单，保存至 `Qlib模型观察_信号日.csv`。这些名单不自动替换原市场分组名单，历史扣费收益未优于候选池。回测明细、训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
+ - `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
+ - 开源资源索引可用于查找因子库和研究框架。[awesome-ai-quant](https://github.com/vicfei/awesome-ai-quant) · [awesome-quant](https://github.com/thuquant/awesome-quant)
+ 
+diff --git a/quant/intraday_report.py b/quant/intraday_report.py
+index 264a350..712c384 100644
+--- a/quant/intraday_report.py
++++ b/quant/intraday_report.py
+@@ -2,7 +2,7 @@
+ from html import escape
+ 
+ from .data import market_prefix
+-from .intraday import EXTRA, POOL, evaluate, prepare
++from .intraday import EXTRA, FACTORS, GAP, INPUTS, POOL, evaluate, prepare
+ from .swing_report import spark
+ 
+ 
+@@ -18,7 +18,27 @@ def comparison(summary, winner, phase):
+ <tbody>{''.join(rows)}</tbody></table></section>"""
+ 
+ 
+-def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None):
++def model_watch_table(model_live, bars):
++    if model_live is None or model_live.empty:
++        return ""
++    groups = []
++    for name, frame in model_live.groupby("模型", sort=False):
++        rows = []
++        for _, row in frame.iterrows():
++            url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
++            series = bars[bars.code == row.code].sort_values("date").close.tail(20)
++            rows.append(f"""<tr><td>{row.排名}</td><td><a href="{url}" target="_blank" rel="noopener">
++{escape(row['name'])}</a><small>{row.code}</small></td><td>{row.close:.2f}</td>
++<td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td><td>{row.score:.4f}</td>
++<td>{spark(list(series))}</td></tr>""")
++        groups.append(f"""<h3>{escape(name)} · 当日预测前五</h3><section><table>
++<thead><tr><th>排名</th><th>股票</th><th>收盘</th><th>今日涨幅</th><th>量比</th><th>预测排序分</th><th>近 20 日</th></tr></thead>
++<tbody>{''.join(rows)}</tbody></table></section>""")
++    return f"""<h2>Qlib 模型的当日候选</h2><p>两张名单各由对应模型直接排序，未做新闻调整。
++历史测试期单笔净均值为负，以下名单用于核对模型实际输出。</p>{''.join(groups)}"""
++
++
++def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None, model_live=None):
+     test = summary[summary.阶段 == "测试"].set_index("规则")
+     valid = summary[summary.阶段 == "验证"].iloc[0]
+     chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
+@@ -37,6 +57,7 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None):
+         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
+     stamp = dates[-1].strftime("%Y%m%d")
+     extra = news_block(reviewed, stamp) if reviewed else ""
++    model_tables = model_watch_table(model_live, bars)
+     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
+     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1"><title>盘中观察 · {dates[-1]:%Y-%m-%d}</title>
+@@ -59,6 +80,7 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
+ <p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。观察条件在收盘后固定。仅在次日开盘严格低于上限时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
+ <section><table><thead><tr><th>观察股</th><th>收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘条件 / 元</th><th>近 20 日</th></tr></thead>
+ <tbody>{''.join(cards)}</tbody></table></section>
++{model_tables}
+ <h2>原量化规则 · 盘中最高价相对买入价涨了多少</h2>
+ <p>测试信号日 {study.开始:%Y-%m-%d} 至 {study.结束:%Y-%m-%d}。市场分组共 {study.信号} 个信号，模拟买入 {study.开盘成交} 笔。
+ 各期限按该段行情完整的笔数计算。三日、五日统计从首个可卖日起累计，排除买入日。</p>
+@@ -83,9 +105,18 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
+ 
+ 
+ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", use_qlib=False):
+-    summary, history, live, winner = evaluate(prepare(bars, base, dates), dates,
++    prepared = prepare(bars, base, dates)
++    summary, history, live, winner = evaluate(prepared, dates,
+                                              watch_count=10 if news else 5,
+                                              qlib_dir=out / "qlib_runs" if use_qlib else None)
++    model_live = None
++    if use_qlib:
++        from .qlib_model import predict, rank_live
++        last = len(dates) - 1
++        train = prepared[prepared.day < last-GAP]
++        sample = prepared[prepared.day == last]
++        scores = predict(train, sample, INPUTS + FACTORS, out / "qlib_runs", GAP)
++        model_live = rank_live(sample, scores)
+     reviewed = None
+     if news:
+         from .news import review_live
+@@ -100,17 +131,22 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+     cols = ["规则", "排名", *keys]
+     files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
+              "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
++    if model_live is not None:
++        model_cols = ["模型", "排名", *keys, "score"]
++        files["Qlib模型观察"] = model_live[model_cols].rename(
++            columns={**keys, "score": "预测排序分"})
+     for name, frame in files.items():
+         frame.to_csv(out / f"{name}_{stamp}.csv", encoding="utf-8-sig", index=False)
+     page = out / f"盘中观察_{stamp}.html"
+-    write_page(page, summary, live, winner, bars, dates, legacy)
++    write_page(page, summary, live, winner, bars, dates, legacy, model_live=model_live)
+     test = summary[(summary.阶段 == "测试") & (summary.规则 == EXTRA)].iloc[0]
+     print(f"盘中观察 · 追加实验，首个可卖日曾涨 2% 占 {test['次日达2%']:.1f}%，"
+           f"模拟单笔净均值 {test['单笔净均值%']:+.2f}%，仅供跟踪。")
+     print(page)
+     if reviewed:
+         combined = out / f"消息观察_{stamp}.html"
+-        write_page(combined, summary, reviewed[0].head(5), winner, bars, dates, legacy, reviewed)
++        write_page(combined, summary, reviewed[0].head(5), winner, bars, dates, legacy,
++                   reviewed, model_live)
+         print(combined)
+     return page
+ 
+diff --git a/quant/qlib_model.py b/quant/qlib_model.py
+index edd4d50..b50a18b 100644
+--- a/quant/qlib_model.py
++++ b/quant/qlib_model.py
+@@ -2,6 +2,8 @@
+ import numpy as np
+ import pandas as pd
+ 
++from .hot_predict import picks
++
+ QLIB_MODEL = "Qlib LightGBM"
+ DOUBLE = "DoubleEnsemble"
+ VALID_DAYS = 10
+@@ -26,6 +28,14 @@ def split_history(train, sample, gap):
+     return fit, valid
+ 
+ 
++def rank_live(sample, scores):
++    """保留每个模型各自的截面前五。"""
++    return pd.concat([
++        picks(sample, score).assign(模型=name)
++        for name, score in scores.items()
++    ], ignore_index=True)
++
++
+ def predict(train, sample, factors, experiment_dir, gap):
+     import qlib
+     from qlib.config import C
+@@ -50,7 +60,7 @@ def predict(train, sample, factors, experiment_dir, gap):
+         return pd.concat({"feature": features, "label": targets}, axis=1)
+ 
+     if not C.registered:
+-        qlib.init(provider_uri=str(experiment_dir.parent))
++        qlib.init()
+     frame = pd.concat([panel(fit, fit.pnl.to_numpy()), panel(valid, valid.pnl.to_numpy()),
+                        panel(sample, np.nan)]).sort_index()
+     dataset = DatasetH(DataHandlerLP.from_df(frame), segments={
+diff --git a/tests/test_qlib_model.py b/tests/test_qlib_model.py
+index 4361e58..ffcdae1 100644
+--- a/tests/test_qlib_model.py
++++ b/tests/test_qlib_model.py
+@@ -1,7 +1,7 @@
+ import pandas as pd
+ import pytest
+ 
+-from quant.qlib_model import split_history
++from quant.qlib_model import rank_live, split_history
+ 
+ 
+ def sample_history():
+@@ -25,3 +25,13 @@ def test_qlib_split_rejects_leaking_or_incomplete_history():
+         split_history(data, data.iloc[[30]], gap=6)
+     with pytest.raises(ValueError):
+         split_history(data.iloc[:10], data.iloc[[39]], gap=6)
++
++
++def test_qlib_models_write_separate_current_top_fives():
++    sample = pd.DataFrame({"day": 1, "code": [f"{n:06d}" for n in range(10)]})
++    lightgbm = pd.Series(range(10), index=sample.index)
++    ensemble = pd.Series(range(10, 0, -1), index=sample.index)
++    result = rank_live(sample, {"Qlib LightGBM": lightgbm, "DoubleEnsemble": ensemble})
++    assert result.groupby("模型").size().to_dict() == {"DoubleEnsemble": 5, "Qlib LightGBM": 5}
++    assert set(result[result.模型 == "Qlib LightGBM"].code) == set(sample.tail(5).code)
++    assert set(result[result.模型 == "DoubleEnsemble"].code) == set(sample.head(5).code)

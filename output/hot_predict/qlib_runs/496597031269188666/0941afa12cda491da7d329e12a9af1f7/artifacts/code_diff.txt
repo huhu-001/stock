@@ -1,0 +1,153 @@
+diff --git a/README.md b/README.md
+index 75def96..a16d3ab 100644
+--- a/README.md
++++ b/README.md
+@@ -36,7 +36,7 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
+ 
+ - 使用同一份盘后数据。进一步筛选当日涨跌幅在 −5% 至 +7%、五日涨跌幅在 −15% 至 +12%、二十日涨幅不超过 25%、量比不超过 4 且近二十日连续有成交的股票。上限为收盘价的 102% 向下取整至分，次日开盘严格低于上限时按开盘价模拟买入。所有涨幅相对模拟买价。买入日的盘中最高价单列，后续第 1、前 3、前 5 个可卖交易日分别统计，缺失行情不跨日填补。
+ - 卖出模拟从首个可卖交易日起以买价上方 2% 向上取整至分挂单。最高价严格越过该价才模拟成交，按开盘价与挂单价较高者估算。未成交按第 5 个可卖日收盘估值，扣往返成本 0.2%。若当日低点和目标价先后顺序未知，按先出现低点估算浮亏。停牌导致不能估值的笔数单列。未模拟资金占用和真实排队。
+-- 首轮用 40 个信号日比较近期振幅、缩量回踩、低位回升和梯度提升回归。训练集和内部验证集以交易日分开，内部验证前、最终测试前均留出完整持有期。隔开 6 个交易日后用 60 个信号日作测试。综合分取 1、3、5 个可卖日内分别触及 1% 和 2% 的六项均值，浮亏达到 5% 扣 0.25，再加两倍净收益（先截到 ±10%），全体信号平均后乘 100，缺失路径或未成交记零分。测试期不重选。
++- 首轮用 40 个信号日比较近期振幅、缩量回踩、低位回升和梯度提升回归。使用 Qlib 的回测还增加 LightGBM 与 DoubleEnsemble，DoubleEnsemble 设为 3 个子模型。训练集和内部验证集以交易日分开，内部验证前、最终测试前均留出完整持有期。隔开 6 个交易日后用 60 个信号日作测试。综合分取 1、3、5 个可卖日内分别触及 1% 和 2% 的六项均值，浮亏达到 5% 扣 0.25，再加两倍净收益（先截到 ±10%），全体信号平均后乘 100，缺失路径或未成交记零分。测试期不重选。
+ - 市场分组是看到首轮结果后追加的研究，固定输出该实验前五留作跟踪，未通过独立验证。按 [Qlib Alpha158](https://github.com/microsoft/qlib/blob/main/qlib/contrib/data/loader.py) 公式计算 23 项因子。近五日平均上涨家数占比按 45% 和 55% 分组，用同组历史中每日因子排名与综合分的协方差估计权重，并加入相当于 20 日的全期均值。没有调用 Alpha-R1、新闻接口或外部推理服务。测试期各模型固定，当前实验用已经走完观察期的历史重新计算权重。统计 CSV 用百分数，逐笔 CSV 的涨幅、浮亏和净收益用小数。
+ 
+ ### 收盘模型
+@@ -46,12 +46,18 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
+ - 训练后用 40 个信号日比较逻辑回归、放量波动、短线反转和追涨。按验证期平均净收益优先选择，隔开 2 个交易日后用 40 个可估值信号日测试。测试只可否决当期观察名单，不用于换规则。空仓条件不追溯应用于历史收益。
+ - `强势对比` 和 `强势明细` 单独回放两段各 60 个信号日及上一信号日，不参与选模。原放量波动按波动率与量比的截面百分位之和排序。上涨放量在股价上涨、量比大于 1 且收在日内上半区的股票中，等权组合上述两项、涨幅百分位和收盘位置。上涨股回归只用每段开始前已知的上涨股历史数据拟合梯度提升回归，按预测次日涨幅排序。以上均为历史研究，未独立验证。
+ 
+-### 新闻复核
++### Qlib 回测与新闻复核
++
++已有环境可直接运行以下命令。新环境在 macOS 上需要先用 `brew install libomp` 安装 LightGBM 依赖，再把 `requirements-qlib.txt` 和 `requirements.txt` 装进同一个 Python 环境。
+ 
+ ```bash
+-python3 main.py hot_predict --refresh --news
++.venv-qlib/bin/python main.py hot_predict --refresh --qlib
++.venv-qlib/bin/python main.py hot_predict --refresh --qlib --news
+ ```
+ 
++- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 预测下一交易日收盘是否高于信号日收盘。标签只用到下一交易日收盘。两个模型按分数取前五，不要求当天收涨，也不使用 0.5 分数线。验证和测试的前五收盘上涨率都高于全体时，才把名单写入 `Qlib模型观察_信号日.csv`，否则该文件只有表头。对照结果写入 `Qlib收盘上涨回测_信号日.csv`。
++- `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
++
+ - `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
+ 
+ 运行完成后打开 `output/hot_predict/盘中观察_YYYYMMDD.html`。其中 `YYYYMMDD` 是最近一个有完整日线的信号日。建议在收盘后运行脚本，次日开盘只按报告中的价格带执行人工复核，不在开盘高开超过 3% 时追买。
+@@ -253,18 +259,13 @@ python3 main.py factors --min-n 5    # 判定有效的最小命中数（默认 3
+ 
+ ### 收盘后预测
+ 
+-交易日收盘后运行以下命令。脚本用已有日线做收盘模型和盘中观察，不再训练 LightGBM 或 DoubleEnsemble。
++交易日收盘后运行以下命令。加上 `--qlib` 时，用下一交易日收盘是否上涨训练 Qlib LightGBM 与 DoubleEnsemble。两个模型在验证和测试都高于全体时，名单写进次日观察页的第一张表。
+ 
+ ```bash
+ cd /Users/huhu/claude-workspace/stock
+ python3 main.py hot_predict
+-python3 main.py hot_predict --refresh
+-```
+-
+-需要同时复核盘后新闻和公告时运行：
+-
+-```bash
+-python3 main.py hot_predict --refresh --news
++.venv-qlib/bin/python main.py hot_predict --qlib
++.venv-qlib/bin/python main.py hot_predict --refresh --qlib --news
+ ```
+ 
+ 报告位于 `output/hot_predict/盘中观察_YYYYMMDD.html`。次日开盘只在相对信号日收盘价低开不超过 3%、高开不超过 3% 时人工复核。实际成交价记为 `P`，止盈为 `P × 1.04`，止损为 `P × 0.97`，最多持有 3 个交易日，未触发时在第 3 个交易日收盘退出。超过开盘价格带不追单。
+diff --git a/main.py b/main.py
+index 54634ac..1165517 100644
+--- a/main.py
++++ b/main.py
+@@ -778,6 +778,7 @@ def build_parser() -> argparse.ArgumentParser:
+     hp.add_argument("--refresh", action="store_true", help="更新指数股票池及独立日线缓存")
+     hp.add_argument("--asof", help="仅使用截至该日的数据，如 20261211")
+     hp.add_argument("--news", action="store_true", help="用本地 Ollama 复核盘后新闻和公告，仅当日使用")
++    hp.add_argument("--qlib", action="store_true", help="同口径回测 Qlib LightGBM 和 DoubleEnsemble")
+     sub.add_parser("check", help="测试各数据源是否可用")
+ 
+     f = sub.add_parser("factors", help="复盘各经验因子的次日命中率（校准综合评估权重）")
+diff --git a/quant/hot_predict.py b/quant/hot_predict.py
+index 5bac0c6..da423c2 100644
+--- a/quant/hot_predict.py
++++ b/quant/hot_predict.py
+@@ -195,13 +195,17 @@ def scores(train, sample, target, columns=None):
+     key = TARGETS[target]
+     cols = list(columns or TARGET_FEATURES[target])
+     data = train.dropna(subset=[key])
++    cols = [col for col in cols if np.isfinite(data[col]).any()]
++    data = data[np.isfinite(data[cols]).all(axis=1)]
+     y = data[key] > LABEL_CUT[target]
+     if y.nunique() < 2:
+         raise SystemExit("训练样本缺少正例或负例")
+     model = make_pipeline(StandardScaler(), LogisticRegression(C=.1, max_iter=300))
+     model.fit(data[cols], y)
++    ready = np.isfinite(sample[cols]).all(axis=1)
+     result = pd.DataFrame(index=sample.index)
+-    result["逻辑回归"] = model.decision_function(sample[cols])
++    result["逻辑回归"] = np.nan
++    result.loc[ready, "逻辑回归"] = model.decision_function(sample.loc[ready, cols])
+     if target == "收涨":
+         return result
+     ranks = sample.groupby("day")[["r1", "volatility", "volume_ratio"]].rank(pct=True)
+@@ -486,6 +490,24 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
+     compare = table_rows("验证")
+     held = table_rows("测试")
+     ranked_once = unique_model_lists(all_ranked)
++    qlib_rows = pd.DataFrame()
++    if intraday is not None:
++        qlib_csv = Path(intraday).parent / f"Qlib模型观察_{dates[-1]:%Y%m%d}.csv"
++        if qlib_csv.exists():
++            qlib_rows = pd.read_csv(qlib_csv, dtype={"代码": str}).rename(columns={
++                "代码": "code", "名称": "name", "收盘": "close", "涨幅": "r1",
++                "五日涨幅": "r5", "预测排序分": "score"})
++            qlib_rows["目标"] = "下一交易日收盘上涨"
++            rate_path = qlib_csv.with_name(f"Qlib收盘上涨回测_{dates[-1]:%Y%m%d}.csv")
++            rates = {}
++            if rate_path.exists():
++                rates = pd.read_csv(rate_path)
++                rates = rates[rates.阶段 == "测试"].set_index("模型")["入选收盘上涨%"].to_dict()
++            qlib_rows["测试净胜率%"] = qlib_rows["模型"].map(rates) if "模型" in qlib_rows else np.nan
++            qlib_rows["支持条件平均测试净胜率%"] = qlib_rows["测试净胜率%"]
++            if "排名" in qlib_rows:
++                qlib_rows["排名"] = pd.to_numeric(qlib_rows["排名"])
++    qlib_top = merge_rankings(qlib_rows, ["模型"])
+     other_top = merge_rankings(ranked_once, ["目标", "模型"])
+ 
+     def candidate_table(frame, show_win_rate):
+@@ -503,7 +525,10 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
+                 "<th>当日涨幅</th><th>近五日涨幅</th><th>支持模型数</th><th>合并分</th>"
+                 f"<th>历史参考胜率</th><th>风险</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
+ 
++    qlib_table = candidate_table(qlib_top, True) if not qlib_top.empty else (
++        "<p>验证或测试的前五收盘上涨率没有同时高于全体，Qlib 名单留空。</p>")
+     other_table = candidate_table(other_top, True)
++    qlib_top.to_csv(path.parent / f"Qlib合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+     other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+ 
+     def source_table(frame):
+@@ -558,9 +583,12 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
+ <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
+ {link}
+ <h2>候选前十</h2>
+-<p>其他模型和量价条件的前十按名次积分合并。同一模型在强势和盈利下名单完全相同时只计一次。
+-支持条件数越多，说明该股出现在更多来源名单中。
+-风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率，不是单只股票的上涨概率。</p>
++<p>表一在 Qlib 两个模型的验证和测试都高于全体收盘上涨率时，才按名次积分合并。目标是下一交易日收盘高于信号日收盘。
++表二将其他模型和量价条件的前十按名次积分合并。同一模型在强势和盈利下名单完全相同时只计一次。
++支持条件数越多，说明该股出现在更多来源名单中。风险标签只是行情特征提示，不是上涨概率。
++Qlib 表的历史参考胜率是前五名在测试期收盘上涨的比例。其他模型表的历史参考胜率是对应规则在测试期的净胜率。</p>
++<h3>Qlib LightGBM + DoubleEnsemble 合并前十</h3>
++{qlib_table}
+ <h3>其他模型与量价条件合并前十</h3>
+ {other_table}
+ {watch}
+@@ -636,7 +664,8 @@ def run(args, cfg):
+     intraday = None
+     if len(dates) - df.day.min() >= MIN_HISTORY:
+         intraday = publish(out, bars, df, dates, page, news=getattr(args, "news", False),
+-                           model=cfg.get("news", {}).get("model", "qwen3.5:latest"))
++                           model=cfg.get("news", {}).get("model", "qwen3.5:latest"),
++                           use_qlib=getattr(args, "qlib", False))
+     else:
+         print("历史长度仅支持原收盘模型，已跳过五日盘中回放。")
+     write_page(page, forecasts, report, bars, dates, comparison, intraday, all_ranked,

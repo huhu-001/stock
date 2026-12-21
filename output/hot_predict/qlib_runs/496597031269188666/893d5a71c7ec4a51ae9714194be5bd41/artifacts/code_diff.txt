@@ -1,0 +1,408 @@
+diff --git a/README.md b/README.md
+index a295307..299239b 100644
+--- a/README.md
++++ b/README.md
+@@ -58,7 +58,7 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
+ .venv-qlib/bin/python main.py hot_predict --refresh --qlib --news
+ ```
+ 
+-- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 拟合模拟净收益。脚本会把市场分组、LightGBM 和 DoubleEnsemble 的每日前五按等权名次投票，输出 `三模型合并` 前五。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。各模型独立名单保存至 `Qlib模型观察_信号日.csv`，合并名单保存至 `盘中观察_信号日.csv`。回测明细、训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
++- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 预测未来三个交易日内盘中最高价是否较信号日收盘上涨至少 1%。这两个模型直接用未来上涨事件训练。买卖收益只在独立执行回放中评估交易规则。输入限制为近 1/3/5/20 日涨幅、量比、日内收盘位置、跳空、20 日高点突破、成交额、相对市场涨幅、MA5/MA20、近 5 日量比和市场上涨家数。量比是当日成交量除以前 20 个交易日均量，剔除了 20 日波动率和宽泛 K 线形态。量价筛选要求信号日收涨、量比至少 1、收盘处于日内上半区且 MA5 高于 MA20，模型分低于 0.5 的候选不输出。每日最多保留各模型前五，再与市场分组按名次投票。方向目标的验证、测试命中率写入 `Qlib上涨事件回测_信号日.csv`，用来衡量历史事件命中情况。训练集、内部验证集和测试集按交易日隔离，目标窗口前留出 6 日。合并名单另有独立执行回放，仍采用开盘跳空、止盈止损与最多持有 3 日规则。各模型名单保存至 `Qlib模型观察_信号日.csv`，合并名单保存至 `盘中观察_信号日.csv`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
+ - 盘中报告的执行回放只在次日开盘相对信号日收盘价低开不超过 3%、高开不超过 3% 时买入，超出范围不追单。实际成交价记为 `P`，止盈为 `P × 1.04`，止损为 `P × 0.97`，最多持有 3 个交易日，未触发时在第 3 个交易日收盘退出。日线无法判断同日止盈止损先后时按止损优先估计。该规则用于模拟和风险控制，不是自动下单指令。
+ - `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
+ 
+@@ -261,7 +261,7 @@ python3 main.py factors --min-n 5    # 判定有效的最小命中数（默认 3
+ 
+ ### 三模型合并选股
+ 
+-交易日收盘后运行以下命令。脚本会更新行情，并合并市场分组、Qlib LightGBM 和 DoubleEnsemble 三个模型的前五名单。
++交易日收盘后运行以下命令。脚本会更新行情，按未来三日上涨事件筛选 Qlib LightGBM 与 DoubleEnsemble 候选，再与市场分组名单合并。
+ 
+ ```bash
+ cd /Users/huhu/claude-workspace/stock
+diff --git a/quant/hot_predict.py b/quant/hot_predict.py
+index 6393ec6..b815ff2 100644
+--- a/quant/hot_predict.py
++++ b/quant/hot_predict.py
+@@ -313,7 +313,7 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
+             qlib_rows = pd.read_csv(qlib_csv, dtype={"代码": str}).rename(columns={
+                 "代码": "code", "名称": "name", "收盘": "close", "涨幅": "r1",
+                 "五日涨幅": "r5", "预测排序分": "score"})
+-            qlib_rows["目标"] = "T+1 净收益"
++            qlib_rows["目标"] = "未来三日盘中触及涨幅1%"
+             qlib_rows["测试净胜率%"] = np.nan
+             qlib_rows["支持条件平均测试净胜率%"] = np.nan
+             qlib_rows["排名"] = pd.to_numeric(qlib_rows["排名"])
+@@ -360,7 +360,8 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
+ <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
+ {link}
+ <h2>候选前十</h2>
+-<p>表一将 Qlib LightGBM 与 DoubleEnsemble 的前十按名次积分合并。表二将其他模型和量价条件的前十按名次积分合并。
++<p>表一将通过未来三日上涨事件分数和量价条件筛选后的 Qlib LightGBM 与 DoubleEnsemble 名单按名次积分合并。
++事件目标为未来三个交易日内盘中最高价较信号日收盘上涨至少 1%。表二将其他模型和量价条件的前十按名次积分合并。
+ 支持模型数越多，说明该股出现在更多来源名单中。风险标签只是行情特征提示，不是上涨概率。</p>
+ <h3>Qlib LightGBM + DoubleEnsemble 合并前十</h3>
+ {qlib_table}
+diff --git a/quant/intraday.py b/quant/intraday.py
+index b03e223..db11a70 100644
+--- a/quant/intraday.py
++++ b/quant/intraday.py
+@@ -11,6 +11,13 @@ VALID, TEST = 40, 60
+ MIN_HISTORY = 60 + 2*GAP + VALID + TEST
+ INPUTS = FEATURES + ["distance", "range5", "range20", "rebound", "upper", "activity",
+                      "run", "ma_gap", "volume5", "price_log", "prior_pop", "momentum"]
++# Qlib 两个分类/集成模型只使用可直接解释的方向、量能、位置和市场强弱字段。
++# 不把 20 日波动率或一篮子宽泛 K 线形态混进上涨目标。
++QLIB_FEATURES = ["r1", "r3", "r5", "r20", "volume_ratio", "position", "gap",
++                 "breakout", "liquidity", "relative", "ma_gap", "volume5",
++                 "momentum", "breadth"]
++RISE_HORIZON = 3
++RISE_THRESHOLD = .01
+ RULES = ["近期振幅", "缩量回踩", "低位回升", "盘中触达", "回撤约束"]
+ POOL = "全部候选"
+ EXTRA = "市场分组"
+@@ -92,6 +99,11 @@ def paths(f, bars, dates):
+         q[~ok] = np.nan
+         future.append(q)
+     op, high, low, close, _ = np.stack(future, axis=1).transpose(2, 0, 1)
++    signal_loc = idx.get_indexer(pd.MultiIndex.from_arrays([f.code, f.day]))
++    signal_close = quote[signal_loc, 3]
++    # 上涨目标是未来三个交易日内盘中最高价较信号日收盘上涨至少 1%。
++    # 直接从完整未来路径取前三个交易日，避免把 T+4 错计入标签。
++    f["rise3"] = rise_event(high, signal_close)
+     price = op[:, 0]
+     fill = price < f.cap.to_numpy()
+     f["entry"] = np.where(fill, price, np.nan)
+@@ -129,6 +141,19 @@ def paths(f, bars, dates):
+     return f
+ 
+ 
++def rise_event(future_high, signal_close, horizon=RISE_HORIZON, threshold=RISE_THRESHOLD):
++    """未来 horizon 个交易日内最高价是否超过信号价 threshold。"""
++    future_high = np.asarray(future_high, dtype=float)[:, :horizon]
++    signal_close = np.asarray(signal_close, dtype=float)
++    if future_high.shape[1] < horizon:
++        return np.full(len(signal_close), np.nan)
++    complete = np.isfinite(future_high).all(axis=1) & np.isfinite(signal_close)
++    result = np.full(len(signal_close), np.nan)
++    result[complete] = (future_high[complete].max(axis=1)
++                        >= signal_close[complete] * (1 + threshold)).astype(float)
++    return result
++
++
+ def by_market(train, sample):
+     """按五日上涨家数占比对历史分组，每天等权，估计因子方向并向全期均值收缩。"""
+     past = train.groupby("day")[FACTORS].rank(pct=True) - .5
+@@ -287,20 +312,34 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
+     valid = test - GAP - VALID
+     if f.empty or valid - GAP - f.day.min() < 60:
+         raise SystemExit("盘中回放历史不足，请补充至少 240 个交易日日线")
+-    records, history = [], []
++    records, history, qlib_direction = [], [], []
+     for label, first, size in [("验证", valid, VALID), ("测试", test, TEST)]:
+         train = f[f.day < first - GAP]
+         sample = f[f.day.between(first, first + size - 1)]
+         if sample.day.nunique() != size:
+             raise SystemExit("盘中回放期间缺少交易日")
+         results = rank_rules(train, sample, [*RULES, EXTRA])
++        qlib_lists, qlib_vote_lists = {}, {}
+         if qlib_dir is not None:
+-            from .qlib_model import predict
+-            scores = predict(train, sample, INPUTS + FACTORS, qlib_dir, GAP)
++            from .qlib_model import predict, picks_rising
++            scores = predict(train, sample, QLIB_FEATURES, qlib_dir, GAP)
+             for name, score in scores.items():
+-                results[name] = picks(sample, score)
++                ranked = picks_rising(sample, score, count=10)
++                qlib_lists[name] = ranked
++                qlib_vote_lists[name] = picks_rising(sample, score, count=5)
++                eligible = sample[sample.rise3.notna() & (sample.r1 > 0)
++                                  & (sample.volume_ratio >= 1)
++                                  & (sample.position >= .5) & (sample.ma_gap > 0)]
++                qlib_direction.append({
++                    "阶段": label, "模型": name, "合格池": len(eligible), "入选": len(ranked),
++                    "入选命中率%": 100 * ranked.rise3.mean() if len(ranked) else np.nan,
++                    "合格池命中率%": 100 * eligible.rise3.mean() if len(eligible) else np.nan,
++                    "全部样本命中率%": 100 * sample.rise3.mean(),
++                })
++                if not ranked.empty:
++                    history.append(ranked.assign(阶段=label, 规则=name))
+             results[MERGED] = merge_top_lists(
+-                sample, {EXTRA: results[EXTRA], **{name: results[name] for name in scores}}
++                sample, {EXTRA: results[EXTRA], **qlib_vote_lists}
+             )
+         for name, rows in {POOL: sample, **results}.items():
+             records.append(dict(阶段=label, 规则=name, 开始=dates[first], 结束=dates[first+size-1],
+@@ -315,11 +354,15 @@ def evaluate(f, dates, watch_count=5, qlib_dir=None):
+     if qlib_dir is not None:
+         from .qlib_model import predict
+         train = f[f.day < last-GAP]
+-        live_scores = predict(train, live_sample, INPUTS + FACTORS, qlib_dir, GAP)
++        live_scores = predict(train, live_sample, QLIB_FEATURES, qlib_dir, GAP)
++        from .qlib_model import picks_rising
+         live_lists = {EXTRA: live}
+-        live_lists.update({name: picks(live_sample, score) for name, score in live_scores.items()})
++        live_lists.update({name: picks_rising(live_sample, score, count=5)
++                           for name, score in live_scores.items()})
+         live = merge_top_lists(live_sample, live_lists, count=watch_count)
+         live["规则"] = MERGED
+     else:
+         live = live.assign(规则=EXTRA)
+-    return pd.DataFrame(records), pd.concat(history), live, winner
++    history_frame = pd.concat(history)
++    history_frame.attrs["qlib_direction"] = pd.DataFrame(qlib_direction)
++    return pd.DataFrame(records), history_frame, live, winner
+diff --git a/quant/intraday_report.py b/quant/intraday_report.py
+index 0a95309..db4e82d 100644
+--- a/quant/intraday_report.py
++++ b/quant/intraday_report.py
+@@ -40,9 +40,11 @@ def comparison(summary, winner, phase):
+ <tbody>{''.join(rows)}</tbody></table></section>"""
+ 
+ 
+-def model_watch_table(model_live, bars):
+-    if model_live is None or model_live.empty:
++def model_watch_table(model_live, bars, direction_report=None):
++    if model_live is None:
+         return ""
++    if model_live.empty:
++        return """<h2>Qlib 上涨事件模型合并名单</h2><p>当前没有股票同时通过上涨分数和量价趋势筛选，名单保持空白。</p>"""
+     merged = []
+     for code, frame in model_live.groupby("code", sort=False):
+         row = frame.sort_values("排名").iloc[0].copy()
+@@ -60,8 +62,19 @@ def model_watch_table(model_live, bars):
+ <td><a href="{url}" target="_blank" rel="noopener">{escape(row['name'])}</a><small>{row.code}</small></td>
+ <td>{row.close:.2f}</td><td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td>
+ <td>{row['合并分']}</td><td>{row.风险}</td><td>{spark(list(series))}</td></tr>""")
+-    return f"""<h2>Qlib 模型合并前十</h2><p>LightGBM 与 DoubleEnsemble 按前十名次积分合并。
+-Qlib 两个模型没有单独计算留出测试净胜率，因此不显示胜率。名单仅用于核对模型排序。</p>
++    test_rows = (direction_report[direction_report.阶段 == "测试"]
++                 if direction_report is not None and not direction_report.empty else pd.DataFrame())
++    evidence = "测试期无合格候选。"
++    if not test_rows.empty:
++        values = [f"{r.模型}筛后 {int(r.入选)} 只的命中率 {r['入选命中率%']:.1f}% ，合格池基准 {r['合格池命中率%']:.1f}%"
++                  for _, r in test_rows.iterrows() if pd.notna(r["入选命中率%"])]
++        evidence = "；".join(values) if values else evidence
++    return f"""<h2>Qlib 上涨事件模型合并名单</h2><p>LightGBM 与 DoubleEnsemble 按筛后名单合并。
++预测目标为未来三个交易日内盘中最高价较信号日收盘上涨至少 1%，训练标签直接取这个上涨事件。买卖收益只在独立执行回放中评估交易规则。
++输入包含近 1/3/5/20 日涨幅、当日量比、日内收盘位置、跳空、20 日高点突破、成交额、相对市场涨幅、MA5/MA20、近 5 日量比和市场上涨家数。
++量比等于当日成交量除以前 20 个交易日均量。模型不使用 20 日波动率或宽泛 K 线形态因子。
++测试期 {evidence}。这是历史事件命中率，不代表个股上涨概率或收益保证。
++候选需同时满足预测分不低于 0.5、当日收涨、量比至少 1、收盘处于日内上半区、MA5 高于 MA20。</p>
+ <section><table><thead><tr><th>排名</th><th>支持模型</th><th>模型数</th><th>股票</th><th>收盘</th><th>今日涨幅</th>
+ <th>量比</th><th>合并分</th><th>风险</th><th>近 20 日</th></tr></thead>
+ <tbody>{''.join(rows)}</tbody></table></section>"""
+@@ -96,7 +109,7 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
+     stamp = dates[-1].strftime("%Y%m%d")
+     extra = news_block(reviewed, stamp) if reviewed else ""
+-    model_tables = model_watch_table(model_live, bars)
++    model_tables = model_watch_table(model_live, bars, ex.get("Qlib上涨事件回测"))
+     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
+     if MERGED in set(live.get("规则", [])):
+         heading = "三模型合并前五"
+@@ -166,8 +179,10 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+     summary, history, live, winner = evaluate(prepared, dates,
+                                              watch_count=10 if news else 5,
+                                              qlib_dir=out / "qlib_runs" if use_qlib else None)
++    direction_report = history.attrs.get("qlib_direction", pd.DataFrame())
+     execution, strategy_trades = {}, {}
+     if use_qlib:
++        execution["Qlib上涨事件回测"] = direction_report
+         for phase in ("验证", "测试"):
+             selected = history[(history.阶段 == phase) & (history.规则 == MERGED)]
+             execution[phase], strategy_trades[phase] = exit_replay(selected, bars, dates)
+@@ -196,14 +211,20 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+     files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
+              "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
+     if model_live is not None:
+-        model_cols = ["模型", "排名", *keys, "score", "风险"]
+-        files["Qlib模型观察"] = model_live[model_cols].rename(
+-            columns={**keys, "score": "预测排序分"})
++        model_cols = ["模型", "排名", *keys, "预测上涨分", "风险"]
++        files["Qlib模型观察"] = (model_live[model_cols].rename(columns=keys)
++                               if not model_live.empty else pd.DataFrame(columns=[
++                                   "模型", "排名", "信号日", "代码", "名称", "收盘", "涨幅",
++                                   "五日涨幅", "量比", "开盘上限不含", "五日市场上涨占比",
++                                   "预测上涨分", "风险"]))
+     if execution:
+         files["合并模型执行回测"] = pd.DataFrame([
+             {"阶段": phase, "规则": "开盘跳空[-3%,+3%] / 止盈4% / 止损3% / 最多3日", **metrics}
+             for phase, metrics in execution.items()
++            if phase in ("验证", "测试")
+         ])
++        if isinstance(direction_report, pd.DataFrame) and not direction_report.empty:
++            files["Qlib上涨事件回测"] = direction_report
+         trades = pd.concat([t.assign(阶段=phase) for phase, t in strategy_trades.items()
+                             if not t.empty], ignore_index=True) if any(
+                                 not t.empty for t in strategy_trades.values()) else pd.DataFrame()
+diff --git a/quant/qlib_model.py b/quant/qlib_model.py
+index 0d16a5a..1c6d316 100644
+--- a/quant/qlib_model.py
++++ b/quant/qlib_model.py
+@@ -1,4 +1,4 @@
+-"""Qlib 对接本地盘后数据。训练标签使用同一套 T+1 模拟净收益。"""
++"""Qlib 方向模型。训练目标为未来三日盘中上涨事件。"""
+ import numpy as np
+ import pandas as pd
+ 
+@@ -13,10 +13,10 @@ PARAMS = dict(learning_rate=.04, num_leaves=15, min_data_in_leaf=300, lambda_l2=
+ 
+ 
+ def split_history(train, sample, gap):
+-    """只用预测前已完全结算的历史，内部验证前也留出完整持有期。"""
++    """只用预测前已完成未来三日观察窗口的历史。"""
+     if sample.empty or train.empty or train.day.max() + gap >= sample.day.min():
+         raise ValueError("Qlib 训练与预测之间需要完整的持有期隔离")
+-    settled = train.dropna(subset=["pnl"])
++    settled = train.dropna(subset=["rise3"])
+     days = np.sort(settled.day.unique())
+     if len(days) <= VALID_DAYS:
+         raise ValueError("Qlib 内部验证历史不足")
+@@ -29,14 +29,34 @@ def split_history(train, sample, gap):
+ 
+ 
+ def rank_live(sample, scores):
+-    """保留每个模型各自的截面前十，并附可解释的风险标签。"""
++    """仅保留上涨分数达标且量价趋势通过筛选的候选。"""
+     from .hot_predict import picks, risk_label
+     frames = []
+     for name, score in scores.items():
+-        top = picks(sample, score, count=10).assign(模型=name)
++        top = picks_rising(sample, score, count=10)
++        if top.empty:
++            continue
++        top["模型"] = name
+         top["风险"] = [risk_label(row, sample) for _, row in top.iterrows()]
+         frames.append(top)
+-    return pd.concat(frames, ignore_index=True)
++    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
++
++
++def rising_eligible(sample, score):
++    """要求分数过半、当日上涨放量、收在日内上半区且均线趋势向上。"""
++    return ((score >= .5) & (sample.r1 > 0)
++            & (sample.volume_ratio >= 1) & (sample.position >= .5)
++            & (sample.ma_gap > 0))
++
++
++def picks_rising(sample, score, count=10):
++    """按未来三日上涨事件分数排序，合格不足时少报。"""
++    eligible = rising_eligible(sample, score)
++    if not eligible.any():
++        return sample.iloc[:0].assign(score=pd.Series(dtype=float), 排名=pd.Series(dtype=int))
++    top = picks(sample.loc[eligible], score.loc[eligible], count=count)
++    top["预测上涨分"] = top.pop("score")
++    return top
+ 
+ 
+ def predict(train, sample, factors, experiment_dir, gap):
+@@ -59,12 +79,12 @@ def predict(train, sample, factors, experiment_dir, gap):
+         features = rows[factors].copy()
+         features.index = pd.MultiIndex.from_frame(rows[["date", "code"]],
+                                                   names=["datetime", "instrument"])
+-        targets = pd.DataFrame({"net_return": labels}, index=features.index)
++        targets = pd.DataFrame({"rise_within_3d": labels}, index=features.index)
+         return pd.concat({"feature": features, "label": targets}, axis=1)
+ 
+     if not C.registered:
+         qlib.init()
+-    frame = pd.concat([panel(fit, fit.pnl.to_numpy()), panel(valid, valid.pnl.to_numpy()),
++    frame = pd.concat([panel(fit, fit.rise3.to_numpy()), panel(valid, valid.rise3.to_numpy()),
+                        panel(sample, np.nan)]).sort_index()
+     dataset = DatasetH(DataHandlerLP.from_df(frame), segments={
+         "train": (fit.date.min(), fit.date.max()),
+@@ -72,7 +92,9 @@ def predict(train, sample, factors, experiment_dir, gap):
+         "test": (sample.date.min(), sample.date.max()),
+     })
+     models = {
+-        QLIB_MODEL: LGBModel(loss="mse", num_boost_round=80, early_stopping_rounds=0, **PARAMS),
++        QLIB_MODEL: LGBModel(loss="binary", num_boost_round=80, early_stopping_rounds=0, **PARAMS),
++        # Qlib 0.9.7 DoubleEnsemble 的误差曲线只实现 MSE。
++        # 对 0/1 事件标签做 MSE 回归，输出仍表示上涨事件分数。
+         DOUBLE: StableEnsemble(loss="mse", num_models=3, epochs=80, decay=1.,
+                                enable_sr=True, enable_fs=True, **PARAMS),
+     }
+@@ -85,7 +107,8 @@ def predict(train, sample, factors, experiment_dir, gap):
+             R.log_params(model=name, train_end=str(fit.date.max().date()),
+                          valid_start=str(valid.date.min().date()), valid_end=str(valid.date.max().date()),
+                          predict_start=str(sample.date.min().date()), predict_end=str(sample.date.max().date()),
+-                         target="net_return", seed=SEED, submodels=getattr(model, "num_models", 1))
++                         target="next_3d_intraday_high_ge_1pct", seed=SEED,
++                         submodels=getattr(model, "num_models", 1))
+             if name == DOUBLE:
+                 # 上游特征置换与采样使用 NumPy 全局随机数。
+                 state = np.random.get_state()
+diff --git a/tests/test_intraday.py b/tests/test_intraday.py
+index 5bf2cf2..5f9d4bc 100644
+--- a/tests/test_intraday.py
++++ b/tests/test_intraday.py
+@@ -52,6 +52,22 @@ def test_entry_limit_halt_and_limit_down():
+     assert result.peak5 == pytest.approx(.01)
+ 
+ 
++def test_qlib_rise_label_uses_only_the_next_three_sessions():
++    # T+1 到 T+3 均未上涨 1%，T+4 大涨也不能把标签改成上涨。
++    highs = np.array([[100.5, 100.8, 100.9, 103.0]])
++    assert model.rise_event(highs, [100]).tolist() == [0.]
++    highs[0, 2] = 101.0
++    assert model.rise_event(highs, [100]).tolist() == [1.]
++    assert np.isnan(model.rise_event([[101.2, np.nan, 103.]], [100])[0])
++
++
++def test_qlib_inputs_use_explicit_volume_and_trend_fields():
++    assert "volume_ratio" in model.QLIB_FEATURES
++    assert "volume5" in model.QLIB_FEATURES
++    assert "volatility" not in model.QLIB_FEATURES
++    assert "breadth" in model.QLIB_FEATURES
++
++
+ def test_three_model_borda_merge_rewards_consensus():
+     sample = pd.DataFrame({"day": [1]*6, "code": list("abcdef"),
+                            "close": [10.]*6, "score": [6, 5, 4, 3, 2, 1]})
+diff --git a/tests/test_qlib_model.py b/tests/test_qlib_model.py
+index 3ad0c31..e46b1bb 100644
+--- a/tests/test_qlib_model.py
++++ b/tests/test_qlib_model.py
+@@ -1,12 +1,12 @@
+ import pandas as pd
+ import pytest
+ 
+-from quant.qlib_model import rank_live, split_history
++from quant.qlib_model import picks_rising, rank_live, split_history
+ 
+ 
+ def sample_history():
+     dates = pd.bdate_range("2026-01-01", periods=40)
+-    return pd.DataFrame({"day": range(40), "date": dates, "pnl": .01})
++    return pd.DataFrame({"day": range(40), "date": dates, "rise3": 1.})
+ 
+ 
+ def test_qlib_training_validation_and_prediction_are_separated():
+@@ -28,10 +28,23 @@ def test_qlib_split_rejects_leaking_or_incomplete_history():
+ 
+ 
+ def test_qlib_models_write_separate_current_top_tens():
+-    sample = pd.DataFrame({"day": 1, "code": [f"{n:06d}" for n in range(10)]})
+-    lightgbm = pd.Series(range(10), index=sample.index)
+-    ensemble = pd.Series(range(10, 0, -1), index=sample.index)
++    sample = pd.DataFrame({"day": 1, "code": [f"{n:06d}" for n in range(10)],
++                           "r1": .01, "volume_ratio": 1.2, "position": .7,
++                           "ma_gap": .02})
++    lightgbm = pd.Series([.51 + n*.04 for n in range(10)], index=sample.index)
++    ensemble = pd.Series([.87 - n*.04 for n in range(10)], index=sample.index)
+     result = rank_live(sample, {"Qlib LightGBM": lightgbm, "DoubleEnsemble": ensemble})
+     assert result.groupby("模型").size().to_dict() == {"DoubleEnsemble": 10, "Qlib LightGBM": 10}
+     assert result[result.模型 == "Qlib LightGBM"].code.iloc[0] == sample.code.iloc[-1]
+     assert result[result.模型 == "DoubleEnsemble"].code.iloc[0] == sample.code.iloc[0]
++
++
++def test_qlib_rising_gate_drops_weak_volume_or_nonpositive_trend():
++    sample = pd.DataFrame({
++        "day": [1, 1, 1], "code": ["000001", "000002", "000003"],
++        "r1": [.01, .01, -.01], "volume_ratio": [1.2, .6, 1.3],
++        "position": [.7, .8, .8], "ma_gap": [.02, .03, .04],
++    })
++    score = pd.Series([.8, .9, .95], index=sample.index)
++    result = picks_rising(sample, score, count=10)
++    assert result.code.tolist() == ["000001"]

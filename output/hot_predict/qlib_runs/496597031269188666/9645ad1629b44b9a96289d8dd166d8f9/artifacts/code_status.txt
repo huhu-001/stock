@@ -1,0 +1,12 @@
+On branch main-stock
+Your branch is up to date with 'origin/main-stock'.
+
+Changes to be committed:
+  (use "git restore --staged <file>..." to unstage)
+	modified:   quant/hot_predict.py
+	modified:   quant/intraday_report.py
+	modified:   quant/qlib_model.py
+	modified:   tests/test_hot_predict.py
+	modified:   tests/test_intraday.py
+	modified:   tests/test_qlib_model.py
+

@@ -1,0 +1,14 @@
+artifact_uri: file:///Users/huhu/claude-workspace/stock/output/hot_predict/qlib_runs/496597031269188666/648e91958b1e44b58a1b4c453a7182c9/artifacts
+end_time: 1797819238827
+entry_point_name: ''
+experiment_id: '496597031269188666'
+lifecycle_stage: active
+run_id: 648e91958b1e44b58a1b4c453a7182c9
+run_name: Qlib LightGBM_20261218
+source_name: ''
+source_type: 4
+source_version: ''
+start_time: 1797819237837
+status: 3
+tags: []
+user_id: huhu

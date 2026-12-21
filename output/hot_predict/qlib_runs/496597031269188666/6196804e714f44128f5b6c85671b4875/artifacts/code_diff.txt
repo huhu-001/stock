@@ -1,0 +1,72 @@
+diff --git a/README.md b/README.md
+index c75141f..8de634e 100644
+--- a/README.md
++++ b/README.md
+@@ -257,7 +257,7 @@ python3 main.py factors --min-n 5    # 判定有效的最小命中数（默认 3
+ 
+ ### 收盘后预测
+ 
+-交易日收盘后运行以下命令。加上 `--qlib` 时，用下一交易日收盘是否上涨训练 Qlib LightGBM 与 DoubleEnsemble，并按预测概率把名单写进次日观察页最上面的单独列表。
++交易日收盘后运行以下命令。加上 `--qlib` 时，用下一交易日收盘是否上涨训练 Qlib LightGBM 与 DoubleEnsemble，名单写在合并前十下面。
+ 
+ ```bash
+ cd /Users/huhu/claude-workspace/stock
+diff --git a/quant/hot_predict.py b/quant/hot_predict.py
+index 3553968..19ae713 100644
+--- a/quant/hot_predict.py
++++ b/quant/hot_predict.py
+@@ -543,8 +543,12 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
+                 "<th>当日涨幅</th><th>近五日涨幅</th><th>支持模型数</th><th>合并分</th>"
+                 f"<th>历史参考胜率</th><th>风险</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
+ 
+-    if qlib_top.empty:
++    qlib_block = ""
++    if qlib_top.empty and not qlib_note:
++        qlib_table = ""
++    elif qlib_top.empty:
+         qlib_table = "<p>这次没有算出 Qlib 上涨概率名单。</p>"
++        qlib_block = f"<h3>Qlib LightGBM + DoubleEnsemble</h3>{qlib_note}{qlib_table}"
+     else:
+         qlib_lines = []
+         for _, item in qlib_top.iterrows():
+@@ -557,6 +561,7 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
+         qlib_table = ("<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘价</th>"
+                       "<th>当日涨幅</th><th>近五日涨幅</th><th>预测概率</th><th>风险</th>"
+                       f"</tr></thead><tbody>{''.join(qlib_lines)}</tbody></table></section>")
++        qlib_block = f"<h3>Qlib LightGBM + DoubleEnsemble</h3>{qlib_note}{qlib_table}"
+     other_table = candidate_table(other_top, True)
+     qlib_top.to_csv(path.parent / f"Qlib合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+     other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+@@ -613,16 +618,13 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
+ <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
+ {link}
+ <h2>候选前十</h2>
+-<p>表一是 Qlib LightGBM 与 DoubleEnsemble 按预测概率选出的前十。表二是其他模型和量价条件按名次积分选出的前十。
+-两张表选出后，都把风险低的放在前面；风险相同则当日涨跌幅绝对值更小的在前。
++<p>其他模型和量价条件的前十按名次积分合并后，风险低的放在前面；风险相同则当日涨跌幅绝对值更小的在前。
+ 同一模型在强势和盈利下名单完全相同时只计一次。支持条件数越多，说明该股出现在更多来源名单中。
+-风险标签只是行情特征提示，不是上涨概率。表一的预测概率是两个模型的平均值。表二的历史参考胜率是对应规则在测试期的净胜率。</p>
+-<h3>Qlib LightGBM + DoubleEnsemble</h3>
+-{qlib_note}
+-{qlib_table}
++风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率。</p>
+ <h3>其他模型与量价条件合并前十</h3>
+ {other_table}
+ {watch}
++{qlib_block}
+ <h2>各模型前十</h2>
+ <p>下面是合并前的原始名单。名次第 1 记 10 分，第 10 记 1 分。放量波动、短线反转、追涨在强势和盈利下名单相同，上面的合并只计一次。强势、盈利、收涨三份逻辑回归名单不同，分别计分。</p>
+ {sources}
+diff --git a/quant/intraday_report.py b/quant/intraday_report.py
+index ce05a61..ebfc026 100644
+--- a/quant/intraday_report.py
++++ b/quant/intraday_report.py
+@@ -101,7 +101,7 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
+     stamp = dates[-1].strftime("%Y%m%d")
+     extra = news_block(reviewed, stamp) if reviewed else ""
+-    model_tables = model_watch_table(model_live, bars, ex.get("Qlib收盘上涨回测"))
++    model_tables = ""
+     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
+     if MERGED in set(live.get("规则", [])):
+         heading = "三模型合并前五"

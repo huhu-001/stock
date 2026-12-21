@@ -1,0 +1,73 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>尾盘隔夜研究</title>
+<style>body{max-width:920px;margin:auto;padding:24px;font:15px/1.7 system-ui;color:#183231}
+h1{font-size:24px}h2{font-size:18px}section{overflow:auto}table{width:100%;border-collapse:collapse}
+td,th{text-align:right;white-space:nowrap;padding:10px;border-bottom:1px solid #dae5df}
+th{background:#edf5ef}td:first-child,th:first-child{text-align:left}a{color:#185fa4}
+strong{color:#a14620}</style><h1>2026-12-14 · 尾盘隔夜观察</h1>
+<p>14:30 截止选股　/　14:45 模拟买入　/　次一交易日 14:30 模拟卖出</p>
+<strong>样本外单笔均值未能覆盖成本，仅供观察。</strong><section><table><tr><th>股票</th><th>14:30 价格</th><th>涨幅</th>
+<th>同期量比</th><th>模型分</th></tr><tr><td><a href="https://quote.eastmoney.com/sh605117.html" target="_blank" rel="noopener">德业股份</a> 605117</td><td>64.06</td><td>-5.10%</td><td>2.34×</td><td>60.3</td></tr><tr><td><a href="https://quote.eastmoney.com/sz002028.html" target="_blank" rel="noopener">思源电气</a> 002028</td><td>98.66</td><td>-0.89%</td><td>1.82×</td><td>58.8</td></tr><tr><td><a href="https://quote.eastmoney.com/sz000937.html" target="_blank" rel="noopener">冀中能源</a> 000937</td><td>3.91</td><td>-4.87%</td><td>3.60×</td><td>57.0</td></tr><tr><td><a href="https://quote.eastmoney.com/sz000062.html" target="_blank" rel="noopener">深圳华强</a> 000062</td><td>23.62</td><td>+1.81%</td><td>1.17×</td><td>55.0</td></tr><tr><td><a href="https://quote.eastmoney.com/sz002065.html" target="_blank" rel="noopener">东华软件</a> 002065</td><td>6.50</td><td>+0.62%</td><td>1.37×</td><td>53.3</td></tr></table></section>
+<h2>样本外信号日 11/16 至 12/11</h2><section><table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>卖点</th>
+      <th>信号</th>
+      <th>结算</th>
+      <th>胜率</th>
+      <th>平均净收益</th>
+      <th>最差单笔</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>验证</th>
+      <td>09:45</td>
+      <td>90</td>
+      <td>90</td>
+      <td>48.89%</td>
+      <td>-0.06%</td>
+      <td>-8.27%</td>
+    </tr>
+    <tr>
+      <th>验证</th>
+      <td>10:30</td>
+      <td>90</td>
+      <td>90</td>
+      <td>36.67%</td>
+      <td>-0.61%</td>
+      <td>-8.83%</td>
+    </tr>
+    <tr>
+      <th>验证</th>
+      <td>14:30</td>
+      <td>90</td>
+      <td>89</td>
+      <td>47.19%</td>
+      <td>0.51%</td>
+      <td>-8.92%</td>
+    </tr>
+    <tr>
+      <th>测试</th>
+      <td>14:30</td>
+      <td>80</td>
+      <td>80</td>
+      <td>40.00%</td>
+      <td>-0.11%</td>
+      <td>-9.37%</td>
+    </tr>
+    <tr>
+      <th>同期候选</th>
+      <td>14:30</td>
+      <td>8093</td>
+      <td>8077</td>
+      <td>45.47%</td>
+      <td>0.01%</td>
+      <td>-11.05%</td>
+    </tr>
+  </tbody>
+</table></section>
+<p>模型分只用于排序。验证期先保留平均净收益为正的卖点，再按胜率选择，测试期固定该卖点。上涨占比低于 25% 时空仓。
+按 15 分钟收盘价模拟，扣除往返 0.20%。缺失行情和近涨停买入、近跌停卖出不计入结算，可能高估收益。
+当前成分股存在幸存者偏差，新浪未复权数据受除权影响。仅供研究。</p></html>

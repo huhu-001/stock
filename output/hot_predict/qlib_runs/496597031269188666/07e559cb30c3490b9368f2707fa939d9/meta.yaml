@@ -1,0 +1,14 @@
+artifact_uri: file:///Users/huhu/claude-workspace/stock/output/hot_predict/qlib_runs/496597031269188666/07e559cb30c3490b9368f2707fa939d9/artifacts
+end_time: 1797581291800
+entry_point_name: ''
+experiment_id: '496597031269188666'
+lifecycle_stage: active
+run_id: 07e559cb30c3490b9368f2707fa939d9
+run_name: DoubleEnsemble_20261217
+source_name: ''
+source_type: 4
+source_version: ''
+start_time: 1797581271918
+status: 3
+tags: []
+user_id: huhu

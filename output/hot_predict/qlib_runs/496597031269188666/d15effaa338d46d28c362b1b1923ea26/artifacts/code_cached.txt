@@ -1,0 +1,439 @@
+diff --git a/quant/hot_predict.py b/quant/hot_predict.py
+index 882aa87..6393ec6 100644
+--- a/quant/hot_predict.py
++++ b/quant/hot_predict.py
+@@ -222,24 +222,76 @@ def observation_list(report, forecasts):
+     return forecasts[(forecasts.目标 == book.目标) & (forecasts.模型 == book.模型)].sort_values("排名")
+ 
+ 
+-def write_page(path, names, report, bars, dates, comparison, intraday=None):
++def risk_label(row, sample):
++    """Simple transparent risk flags, not a calibrated probability."""
++    vol_rank = (sample.volatility.rank(pct=True).get(row.name, .5)
++                if "volatility" in sample else .5)
++    flags = [
++        row.get("r1", 0) >= .07,
++        row.get("r5", 0) <= -.10,
++        vol_rank >= .80,
++        row.get("volume_ratio", 0) >= 4,
++        row.get("gap", 0) >= .05,
++    ]
++    count = sum(bool(flag) for flag in flags)
++    return "高" if count >= 2 else "中" if count == 1 else "低"
++
++
++def all_model_live(df, dates, report, count=10):
++    """Rank the top N for every baseline model and objective, without the trade gate."""
++    end = len(dates) - 1
++    fit = df[df.day <= end - 2]
++    live = df[df.day == end]
++    rows = []
++    for target in ("强势", "盈利"):
++        ranked = scores(fit, live, target)
++        for model_name in ranked.columns:
++            top = picks(live, ranked[model_name], count=count).copy()
++            hist = report[(report.阶段 == "测试") & (report.目标 == target)
++                          & (report.模型 == model_name)]
++            win_rate = float(hist["净胜率%"].iloc[0]) if not hist.empty else np.nan
++            valid = report[(report.阶段 == "验证") & (report.目标 == target)
++                           & (report.模型 == model_name)]
++            valid_rate = float(valid["净胜率%"].iloc[0]) if not valid.empty else np.nan
++            top["目标"] = target
++            top["模型"] = model_name
++            top["测试净胜率%"] = win_rate
++            top["验证净胜率%"] = valid_rate
++            top["风险"] = [risk_label(row, live) for _, row in top.iterrows()]
++            rows.append(top)
++    if not rows:
++        return pd.DataFrame()
++    return pd.concat(rows, ignore_index=True)
++
++
++def merge_rankings(frame, groups, count=10):
++    """Borda-style rank merge. Each source list contributes 11-rank points."""
++    if frame is None or frame.empty:
++        return pd.DataFrame()
++    rows = []
++    for code, stock in frame.groupby("code", sort=False):
++        stock = stock.sort_values("排名")
++        points = sum(11 - int(row.排名) for _, row in stock.iterrows())
++        sources = list(dict.fromkeys(str(row) for row in stock[groups].itertuples(index=False, name=None)))
++        record = stock.iloc[0].to_dict()
++        record["合并分"] = points
++        record["支持条件数"] = len(sources)
++        record["支持条件"] = "、".join(sources)
++        if "测试净胜率%" in stock:
++            record["支持条件平均测试净胜率%"] = stock["测试净胜率%"].mean()
++        rows.append(record)
++    return (pd.DataFrame(rows).sort_values(["合并分", "支持条件数", "code"],
++                                          ascending=[False, False, True])
++            .head(count).reset_index(drop=True))
++
++
++def write_page(path, names, report, bars, dates, comparison, intraday=None, all_ranked=None):
+     from .data import market_prefix
+-    from .swing_report import spark
+ 
+     book = chosen_book(report)
+     base = report[(report.阶段 == "测试") & (report.目标 == "基准") & (report.模型 == "全部候选")].iloc[0]
+     day = dates[-1]
+     link = f'<p><a href="{intraday.name}">盘中观察与五日冲高回放</a></p>' if intraday else ""
+-    rows = []
+-    for _, row in names.iterrows():
+-        url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
+-        hist = bars[(bars.code == row.code) & (bars.date <= day)].sort_values("date").close.tail(20)
+-        color = "up" if row.r1 > 0 else "down"
+-        rows.append(
+-            f"<tr><td>{int(row.排名):02d}</td><td><strong><a href=\"{url}\" target=\"_blank\" "
+-            f"rel=\"noopener noreferrer\">{escape(row['name'])}</a></strong><small>{row.code}</small></td>"
+-            f"<td>{row.close:.2f}</td><td class=\"{color}\">{row.r1:+.2%}</td>"
+-            f"<td>{spark(list(hist))}</td></tr>")
+     def table_rows(stage):
+         lines = []
+         for _, row in report[report.阶段 == stage].iterrows():
+@@ -254,11 +306,44 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None):
+ 
+     compare = table_rows("验证")
+     held = table_rows("测试")
++    qlib_rows = pd.DataFrame()
++    if intraday is not None:
++        qlib_csv = Path(intraday).parent / f"Qlib模型观察_{dates[-1]:%Y%m%d}.csv"
++        if qlib_csv.exists():
++            qlib_rows = pd.read_csv(qlib_csv, dtype={"代码": str}).rename(columns={
++                "代码": "code", "名称": "name", "收盘": "close", "涨幅": "r1",
++                "五日涨幅": "r5", "预测排序分": "score"})
++            qlib_rows["目标"] = "T+1 净收益"
++            qlib_rows["测试净胜率%"] = np.nan
++            qlib_rows["支持条件平均测试净胜率%"] = np.nan
++            qlib_rows["排名"] = pd.to_numeric(qlib_rows["排名"])
++    qlib_top = merge_rankings(qlib_rows, ["模型"])
++    other_top = merge_rankings(all_ranked, ["目标", "模型"])
++
++    def candidate_table(frame, show_win_rate):
++        lines = []
++        for rank, (_, item) in enumerate(frame.iterrows(), 1):
++            url = f"https://quote.eastmoney.com/{market_prefix(str(item['code']))}{item['code']}.html"
++            win_rate = item.get("支持条件平均测试净胜率%", np.nan)
++            win_text = f"{win_rate:.1f}%" if show_win_rate and np.isfinite(win_rate) else "未单独统计"
++            lines.append(f"<tr><td>{rank}</td><td><a href=\"{url}\" target=\"_blank\" "
++                f"rel=\"noopener noreferrer\">{escape(str(item['name']))}</a> {item['code']}</td>"
++                f"<td>{item['close']:.2f}</td><td>{item['r1']:+.2%}</td><td>{item['r5']:+.2%}</td>"
++                f"<td>{item['支持条件数']}</td><td>{item['合并分']}</td><td>{win_text}</td>"
++                f"<td>{escape(str(item['风险']))}</td></tr>")
++        return ("<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘价</th>"
++                "<th>当日涨幅</th><th>近五日涨幅</th><th>支持模型数</th><th>合并分</th>"
++                f"<th>历史参考胜率</th><th>风险</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
++
++    qlib_table = candidate_table(qlib_top, False)
++    other_table = candidate_table(other_top, True)
++    qlib_top.to_csv(path.parent / f"Qlib合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
++    other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+     if names.empty:
+-        watch = "<aside>空仓观察。验证期和测试期均须扣费后均值为正，且无买入后缺失估值的记录。本次未通过。</aside>"
++        watch = "<aside>当前没有通过历史收益门槛的可执行名单。上表保留各模型排序，供比较和复盘，不代表买入信号。</aside>"
+     else:
+-        watch = ("<table><thead><tr><th>排名</th><th>股票</th><th>收盘 / 元</th><th>当日涨幅</th>"
+-                 "<th>近 20 日走势</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
++        watch = (f"<aside>历史门槛保留了 {escape(str(book.目标))} / {escape(str(book.模型))} 排序。"
++                 "该历史结果不代表单只股票上涨概率，候选详情见上表。</aside>")
+     view = comparison[["阶段", "起始", "结束", "模型", "信号数", "次日上涨%", "次日均涨幅%",
+                        "盘中达3%占比", "平均净收益%"]]
+     strength = view.to_html(index=False, border=0, na_rep="待结算", float_format=lambda x: f"{x:.2f}%")
+@@ -274,6 +359,14 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
+ </style></head><body>
+ <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
+ {link}
++<h2>候选前十</h2>
++<p>表一将 Qlib LightGBM 与 DoubleEnsemble 的前十按名次积分合并。表二将其他模型和量价条件的前十按名次积分合并。
++支持模型数越多，说明该股出现在更多来源名单中。风险标签只是行情特征提示，不是上涨概率。</p>
++<h3>Qlib LightGBM + DoubleEnsemble 合并前十</h3>
++{qlib_table}
++<p>Qlib 两模型没有独立留出回测胜率，故不填单股胜率。历史参考胜率不能解释为个股上涨概率。</p>
++<h3>其他模型与量价条件合并前十</h3>
++{other_table}
+ {watch}
+ <h2>强势延续能否改善前五名表现？</h2>
+ <p>按信号日分组，每日最多 5 只。次日涨幅与盘中最高涨幅均以信号日收盘为基准。盘中触及 3% 不代表能赚 3%。
+@@ -301,6 +394,7 @@ def run(args, cfg):
+     bars = load_bars(cfg, args.refresh, cutoff)
+     df, dates = panel(bars)
+     report, details, forecasts = evaluate(df, dates)
++    all_ranked = all_model_live(df, dates, report, count=10)
+     forecasts = observation_list(report, forecasts)
+     comparison, replay = compare_strength(df, dates)
+     out = Path(cfg["output_dir"]) / "hot_predict"
+@@ -316,6 +410,12 @@ def run(args, cfg):
+     for name, table in [("回测", report), ("明细", trades), ("预测", forecast),
+                         ("强势对比", comparison), ("强势明细", record)]:
+         table.to_csv(out / f"{name}_{dates[-1]:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
++    rank_cols = ["date", "目标", "模型", "排名", "code", "name", "close", "r1", "r5",
++                 "volume_ratio", "验证净胜率%", "测试净胜率%", "风险"]
++    all_ranked[rank_cols].rename(columns={
++        "date": "信号日", "code": "代码", "name": "名称", "close": "收盘价",
++        "r1": "当日涨幅", "r5": "近五日涨幅", "volume_ratio": "量比20",
++    }).to_csv(out / f"各模型前十_{dates[-1]:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
+     page = out / f"次日上涨预测_{(dates[-1] + pd.offsets.BDay(1)):%Y%m%d}.html"
+     from .intraday import MIN_HISTORY
+     from .intraday_report import publish
+@@ -326,7 +426,7 @@ def run(args, cfg):
+                            use_qlib=getattr(args, "qlib", False))
+     else:
+         print("历史长度仅支持原收盘模型，已跳过五日盘中回放。")
+-    write_page(page, forecasts, report, bars, dates, comparison, intraday)
++    write_page(page, forecasts, report, bars, dates, comparison, intraday, all_ranked)
+     book = chosen_book(report)
+     valid = report[(report.阶段 == "验证") & (report.目标 == book.目标) & (report.模型 == book.模型)].iloc[0]
+     print(f"选中 {book.目标} / {book.模型}，验证期平均净收益 {valid['平均净收益%']:+.2f}%，"
+diff --git a/quant/intraday_report.py b/quant/intraday_report.py
+index 220bb9a..0a95309 100644
+--- a/quant/intraday_report.py
++++ b/quant/intraday_report.py
+@@ -1,6 +1,7 @@
+ """同一份盘后行情的盘中机会、持仓风险及逐笔回放。"""
+ from html import escape
+ 
++import numpy as np
+ import pandas as pd
+ 
+ from .data import market_prefix
+@@ -9,6 +10,24 @@ from .intraday import (EXTRA, FACTORS, GAP, INPUTS, MERGED, POOL, evaluate,
+ from .swing_report import spark
+ 
+ 
++def trade_gate_passed(execution):
++    """Enable entry prices only when both held-out periods clear the basic gate."""
++    for phase in ("验证", "测试"):
++        metrics = (execution or {}).get(phase)
++        if not metrics:
++            return False
++        try:
++            net_mean = float(metrics["净均值%"])
++            net_win_rate = float(metrics["净胜率%"])
++        except (KeyError, TypeError, ValueError):
++            return False
++        if not np.isfinite(net_mean) or not np.isfinite(net_win_rate):
++            return False
++        if net_mean <= 0 or net_win_rate <= 50:
++            return False
++    return True
++
++
+ def comparison(summary, winner, phase):
+     rows = []
+     for _, r in summary[summary.阶段 == phase].iterrows():
+@@ -24,21 +43,28 @@ def comparison(summary, winner, phase):
+ def model_watch_table(model_live, bars):
+     if model_live is None or model_live.empty:
+         return ""
+-    groups = []
+-    for name, frame in model_live.groupby("模型", sort=False):
+-        rows = []
+-        for _, row in frame.iterrows():
+-            url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
+-            series = bars[bars.code == row.code].sort_values("date").close.tail(20)
+-            rows.append(f"""<tr><td>{row.排名}</td><td><a href="{url}" target="_blank" rel="noopener">
+-{escape(row['name'])}</a><small>{row.code}</small></td><td>{row.close:.2f}</td>
+-<td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td><td>{row.score:.4f}</td>
+-<td>{spark(list(series))}</td></tr>""")
+-        groups.append(f"""<h3>{escape(name)} · 当日预测前五</h3><section><table>
+-<thead><tr><th>排名</th><th>股票</th><th>收盘</th><th>今日涨幅</th><th>量比</th><th>预测排序分</th><th>近 20 日</th></tr></thead>
+-<tbody>{''.join(rows)}</tbody></table></section>""")
+-    return f"""<h2>Qlib 模型的当日候选</h2><p>两张名单各由对应模型直接排序，未做新闻调整。
+-历史测试期单笔净均值为负，以下名单用于核对模型实际输出。</p>{''.join(groups)}"""
++    merged = []
++    for code, frame in model_live.groupby("code", sort=False):
++        row = frame.sort_values("排名").iloc[0].copy()
++        row["合并分"] = sum(11 - int(rank) for rank in frame.排名)
++        row["支持模型"] = "、".join(frame.模型.astype(str).drop_duplicates())
++        row["模型数"] = frame.模型.nunique()
++        merged.append(row)
++    merged = pd.DataFrame(merged).sort_values(
++        ["合并分", "模型数", "code"], ascending=[False, False, True]).head(10)
++    rows = []
++    for rank, (_, row) in enumerate(merged.iterrows(), 1):
++        url = f"https://quote.eastmoney.com/{market_prefix(row.code)}{row.code}.html"
++        series = bars[bars.code == row.code].sort_values("date").close.tail(20)
++        rows.append(f"""<tr><td>{rank}</td><td>{escape(row['支持模型'])}</td><td>{row['模型数']}</td>
++<td><a href="{url}" target="_blank" rel="noopener">{escape(row['name'])}</a><small>{row.code}</small></td>
++<td>{row.close:.2f}</td><td>{row.r1:+.2%}</td><td>{row.volume_ratio:.2f}</td>
++<td>{row['合并分']}</td><td>{row.风险}</td><td>{spark(list(series))}</td></tr>""")
++    return f"""<h2>Qlib 模型合并前十</h2><p>LightGBM 与 DoubleEnsemble 按前十名次积分合并。
++Qlib 两个模型没有单独计算留出测试净胜率，因此不显示胜率。名单仅用于核对模型排序。</p>
++<section><table><thead><tr><th>排名</th><th>支持模型</th><th>模型数</th><th>股票</th><th>收盘</th><th>今日涨幅</th>
++<th>量比</th><th>合并分</th><th>风险</th><th>近 20 日</th></tr></thead>
++<tbody>{''.join(rows)}</tbody></table></section>"""
+ 
+ 
+ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+@@ -46,15 +72,22 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+     test = summary[summary.阶段 == "测试"].set_index("规则")
+     valid = summary[summary.阶段 == "验证"].iloc[0]
+     chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
++    ex = execution or {}
++    valid_exec, test_exec = ex.get("验证", {}), ex.get("测试", {})
++    trade_gate = trade_gate_passed(ex)
+     cards = []
+     for _, r in live.iterrows():
+         url = f"https://quote.eastmoney.com/{market_prefix(r.code)}{r.code}.html"
+         series = bars[bars.code == r.code].sort_values("date").close.tail(20)
+-        low = round(float(r.close) * .97 + 1e-8, 2)
+-        high = round(float(r.close) * 1.03 + 1e-8, 2)
++        if trade_gate:
++            low = round(float(r.close) * .97 + 1e-8, 2)
++            high = round(float(r.close) * 1.03 + 1e-8, 2)
++            entry_cell = f"{low:.2f}–{high:.2f}<small>成交价 P：止盈 ≥ 1.04P，止损 ≤ 0.97P</small>"
++        else:
++            entry_cell = "暂不生成买入区间<small>仅作观察</small>"
+         cards.append(f"""<tr><td><a href="{url}" target="_blank" rel="noopener">{escape(r['name'])}</a>
+ <small>{r.code} · {int(r.get('模型数', 1))}/3 模型同选</small></td><td>{r.close:.2f}</td><td>{r.r1:+.2%}</td><td>{r.r5:+.2%}</td>
+-<td>{r.volume_ratio:.2f}</td><td>{low:.2f}–{high:.2f}<small>成交价 P：止盈 ≥ 1.04P，止损 ≤ 0.97P</small></td><td>{spark(list(series))}</td></tr>""")
++<td>{r.volume_ratio:.2f}</td><td>{entry_cell}</td><td>{spark(list(series))}</td></tr>""")
+     matrix = []
+     for label, period, count in [("买入日 · 不可卖", "当日", "开盘成交"), ("首个可卖日", "次日", "次日有效"),
+                                  ("前 3 个可卖日", "三日", "三日有效"), ("前 5 个可卖日", "五日", "完整路径")]:
+@@ -67,8 +100,6 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
+     if MERGED in set(live.get("规则", [])):
+         heading = "三模型合并前五"
+-    ex = execution or {}
+-    test_exec = ex.get("测试", {})
+     execution_html = f"""<h2>执行规则与历史留出回放</h2>
+ <p>次日开盘相对报告收盘价在 −3% 至 +3%（含）才买。低于区间视为异常跳空不接，高于区间不追。
+ 买入后第 1 至第 3 个交易日内，止盈 +4%，止损 −3%，触发后退出；都未触发则第 3 日收盘退出。
+@@ -76,6 +107,9 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
+ <p>三模型合并策略测试期在此规则下模拟买入 {test_exec.get('买入', 0)} 笔，净胜率
+ {test_exec.get('净胜率%', float('nan')):.1f}%，单笔净均值 {test_exec.get('净均值%', float('nan')):+.2f}%，
+ 平均最深浮亏 {test_exec.get('平均回撤%', float('nan')):.2f}%。这是历史模拟统计，无法保证下一笔结果。</p>"""
++    if not trade_gate:
++        execution_html += """<aside>买入门槛未通过：验证段和测试段必须同时达到净均值为正、净胜率高于 50%。
++当前结果未达到，因此名单仅供观察，报告不生成买入价带。</aside>"""
+     execution_html += """<p>次日收盘后运行命令
+ <code>.venv-qlib/bin/python main.py hot_predict --refresh --qlib</code>。
+ 若要启用盘后新闻复核，再加 <code>--news</code>。脚本完成后打开同目录的
+@@ -93,13 +127,13 @@ th{{background:#edf5f3;font-size:13px}}svg{{vertical-align:middle}}summary{{curs
+ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-top:14px;font-size:13px}}
+ </style></head><body>
+ <header><strong>HOT　/　沪深主板</strong><span>{dates[-1]:%Y.%m.%d} 收盘</span></header>
+-<h1>盘中上涨机会 · 次日开盘计划</h1>
++<h1>盘中上涨机会 · {'次日开盘计划' if trade_gate else '仅供观察'}</h1>
+ <aside>原先选出的「{winner}」在测试期单笔净均值 {chosen['单笔净均值%']:+.2f}%，同期候选池 {pool['单笔净均值%']:+.2f}%。
+ 下表「市场分组」是看过首轮结果后增加的实验，单笔净均值 {study['单笔净均值%']:+.2f}%，尚未独立验证。</aside>
+ {extra}
+ <h2>下个交易日 · {heading}</h2>
+-<p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。名单在收盘后固定。仅在次日开盘满足下方价格带时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
+-<section><table><thead><tr><th>观察股</th><th>信号收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘可买范围 / 元</th><th>近 20 日</th></tr></thead>
++<p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。名单在收盘后固定。{('只在次日开盘满足下方价格带时按开盘价模拟买入，未满足不补选。' if trade_gate else '当前回测未达到买入门槛，名单仅作观察，不作为买入信号。')}股票名可查看东方财富行情。</p>
++<section><table><thead><tr><th>观察股</th><th>信号收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>{'开盘可买范围 / 元' if trade_gate else '交易状态'}</th><th>近 20 日</th></tr></thead>
+ <tbody>{''.join(cards)}</tbody></table></section>
+ {model_tables}
+ {execution_html}
+@@ -162,7 +196,7 @@ def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest",
+     files = {"盘中对比": summary, "盘中观察": live[cols].rename(columns=keys),
+              "盘中明细": history[["阶段", *cols, *future]].rename(columns={**keys, **future})}
+     if model_live is not None:
+-        model_cols = ["模型", "排名", *keys, "score"]
++        model_cols = ["模型", "排名", *keys, "score", "风险"]
+         files["Qlib模型观察"] = model_live[model_cols].rename(
+             columns={**keys, "score": "预测排序分"})
+     if execution:
+diff --git a/quant/qlib_model.py b/quant/qlib_model.py
+index b50a18b..0d16a5a 100644
+--- a/quant/qlib_model.py
++++ b/quant/qlib_model.py
+@@ -29,11 +29,14 @@ def split_history(train, sample, gap):
+ 
+ 
+ def rank_live(sample, scores):
+-    """保留每个模型各自的截面前五。"""
+-    return pd.concat([
+-        picks(sample, score).assign(模型=name)
+-        for name, score in scores.items()
+-    ], ignore_index=True)
++    """保留每个模型各自的截面前十，并附可解释的风险标签。"""
++    from .hot_predict import picks, risk_label
++    frames = []
++    for name, score in scores.items():
++        top = picks(sample, score, count=10).assign(模型=name)
++        top["风险"] = [risk_label(row, sample) for _, row in top.iterrows()]
++        frames.append(top)
++    return pd.concat(frames, ignore_index=True)
+ 
+ 
+ def predict(train, sample, factors, experiment_dir, gap):
+diff --git a/tests/test_hot_predict.py b/tests/test_hot_predict.py
+index f1bdf2a..ad9942c 100644
+--- a/tests/test_hot_predict.py
++++ b/tests/test_hot_predict.py
+@@ -84,6 +84,31 @@ def test_ranking_per_day():
+     assert top.groupby("day").r1.apply(lambda r: r.is_monotonic_decreasing).all()
+ 
+ 
++def test_all_model_live_returns_top_ten_with_test_win_rate_and_risk_labels():
++    from quant.hot_predict import all_model_live
++    data, dates = panel(history())
++    report, _, _ = evaluate(data, dates)
++    ranked = all_model_live(data, dates, report, count=10)
++    assert set(ranked.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨"}
++    assert set(ranked.目标) == {"强势", "盈利"}
++    assert ranked.groupby(["目标", "模型"]).size().le(10).all()
++    assert ranked["测试净胜率%"].notna().all()
++    assert set(ranked.风险) <= {"低", "中", "高"}
++
++
++def test_rank_merge_rewards_consensus_and_limits_to_ten():
++    from quant.hot_predict import merge_rankings
++    data = pd.DataFrame({
++        "code": ["a", "b", "c", "a", "b", "d"],
++        "模型": ["m1"]*3 + ["m2"]*3,
++        "排名": [1, 2, 3, 2, 1, 3],
++        "close": [10]*6,
++    })
++    merged = merge_rankings(data, ["模型"], count=2)
++    assert merged.code.tolist() == ["a", "b"]
++    assert merged.支持条件数.tolist() == [2, 2]
++
++
+ def test_limit_loss_counted_in_model_selection():
+     from quant.hot_predict import metrics
+     bars = history()
+diff --git a/tests/test_intraday.py b/tests/test_intraday.py
+index d13237a..5bf2cf2 100644
+--- a/tests/test_intraday.py
++++ b/tests/test_intraday.py
+@@ -4,6 +4,16 @@ import pytest
+ 
+ from quant import intraday as model
+ from quant.hot_predict import COST, panel
++from quant.intraday_report import trade_gate_passed
++
++
++def test_trade_gate_requires_positive_results_in_both_held_out_periods():
++    good = {"净均值%": .2, "净胜率%": 51}
++    assert trade_gate_passed({"验证": good, "测试": good})
++    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": -.5, "净胜率%": 55}})
++    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": .1, "净胜率%": 50}})
++    assert not trade_gate_passed({"验证": good})
++    assert not trade_gate_passed({"验证": good, "测试": {"净均值%": float("nan"), "净胜率%": 60}})
+ 
+ 
+ def example():
+diff --git a/tests/test_qlib_model.py b/tests/test_qlib_model.py
+index ffcdae1..3ad0c31 100644
+--- a/tests/test_qlib_model.py
++++ b/tests/test_qlib_model.py
+@@ -27,11 +27,11 @@ def test_qlib_split_rejects_leaking_or_incomplete_history():
+         split_history(data.iloc[:10], data.iloc[[39]], gap=6)
+ 
+ 
+-def test_qlib_models_write_separate_current_top_fives():
++def test_qlib_models_write_separate_current_top_tens():
+     sample = pd.DataFrame({"day": 1, "code": [f"{n:06d}" for n in range(10)]})
+     lightgbm = pd.Series(range(10), index=sample.index)
+     ensemble = pd.Series(range(10, 0, -1), index=sample.index)
+     result = rank_live(sample, {"Qlib LightGBM": lightgbm, "DoubleEnsemble": ensemble})
+-    assert result.groupby("模型").size().to_dict() == {"DoubleEnsemble": 5, "Qlib LightGBM": 5}
+-    assert set(result[result.模型 == "Qlib LightGBM"].code) == set(sample.tail(5).code)
+-    assert set(result[result.模型 == "DoubleEnsemble"].code) == set(sample.head(5).code)
++    assert result.groupby("模型").size().to_dict() == {"DoubleEnsemble": 10, "Qlib LightGBM": 10}
++    assert result[result.模型 == "Qlib LightGBM"].code.iloc[0] == sample.code.iloc[-1]
++    assert result[result.模型 == "DoubleEnsemble"].code.iloc[0] == sample.code.iloc[0]

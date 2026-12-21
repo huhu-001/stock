@@ -1,0 +1,394 @@
+diff --git a/.gitignore b/.gitignore
+index 63ebc37..87b760c 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,6 +1,16 @@
+-data/
+-output/
++data/**/*.csv
++data/**/*.parquet
++data/**/*.json
++output/**/*.csv
++output/**/*.html
++output/**/*.log
++output/**/*.joblib
++output/**/*.pkl
++output/**/消息快照_*.json
++output/plotly.min.js
++output/hot_predict/qlib_runs/
+ __pycache__/
+ *.pyc
+ .pytest_cache/
+ .venv/
++.venv-qlib/
+diff --git a/README.md b/README.md
+index 2f63c8d..d1d426c 100644
+--- a/README.md
++++ b/README.md
+@@ -36,7 +36,7 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
+ 
+ - 使用同一份盘后数据。进一步筛选当日涨跌幅在 −5% 至 +7%、五日涨跌幅在 −15% 至 +12%、二十日涨幅不超过 25%、量比不超过 4 且近二十日连续有成交的股票。上限为收盘价的 102% 向下取整至分，次日开盘严格低于上限时按开盘价模拟买入。所有涨幅相对模拟买价。买入日的盘中最高价单列，后续第 1、前 3、前 5 个可卖交易日分别统计，缺失行情不跨日填补。
+ - 卖出模拟从首个可卖交易日起以买价上方 2% 向上取整至分挂单。最高价严格越过该价才模拟成交，按开盘价与挂单价较高者估算。未成交按第 5 个可卖日收盘估值，扣往返成本 0.2%。若当日低点和目标价先后顺序未知，按先出现低点估算浮亏。停牌导致不能估值的笔数单列。未模拟资金占用和真实排队。
+-- 首轮用 40 个信号日比较近期振幅、缩量回踩、低位回升和两种梯度提升回归，间隔 6 个交易日后用 60 个信号日回放。综合分取 1、3、5 个可卖日内分别触及 1% 和 2% 的六项均值，浮亏达到 5% 扣 0.25，再加两倍净收益（先截到 ±10%），全体信号平均后乘 100，缺失路径或未成交记零分。测试期不重选。
++- 首轮用 40 个信号日比较近期振幅、缩量回踩、低位回升和梯度提升回归。使用 Qlib 的回测还增加 LightGBM 与 DoubleEnsemble，DoubleEnsemble 设为 3 个子模型。训练集和内部验证集以交易日分开，内部验证前、最终测试前均留出完整持有期。隔开 6 个交易日后用 60 个信号日作测试。综合分取 1、3、5 个可卖日内分别触及 1% 和 2% 的六项均值，浮亏达到 5% 扣 0.25，再加两倍净收益（先截到 ±10%），全体信号平均后乘 100，缺失路径或未成交记零分。测试期不重选。
+ - 市场分组是看到首轮结果后追加的研究，固定输出该实验前五留作跟踪，未通过独立验证。按 [Qlib Alpha158](https://github.com/microsoft/qlib/blob/main/qlib/contrib/data/loader.py) 公式计算 23 项因子。近五日平均上涨家数占比按 45% 和 55% 分组，用同组历史中每日因子排名与综合分的协方差估计权重，并加入相当于 20 日的全期均值。没有调用 Alpha-R1、新闻接口或外部推理服务。测试期各模型固定，当前实验用已经走完观察期的历史重新计算权重。统计 CSV 用百分数，逐笔 CSV 的涨幅、浮亏和净收益用小数。
+ 
+ ### 收盘模型
+@@ -46,6 +46,18 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
+ - 训练后用 40 个信号日比较逻辑回归、放量波动、短线反转和追涨。按验证期平均净收益优先选择，隔开 2 个交易日后用 40 个可估值信号日测试。测试只可否决当期观察名单，不用于换规则。空仓条件不追溯应用于历史收益。
+ - `强势对比` 和 `强势明细` 单独回放两段各 60 个信号日及上一信号日，不参与选模。原放量波动按波动率与量比的截面百分位之和排序。上涨放量在股价上涨、量比大于 1 且收在日内上半区的股票中，等权组合上述两项、涨幅百分位和收盘位置。上涨股回归只用每段开始前已知的上涨股历史数据拟合梯度提升回归，按预测次日涨幅排序。以上均为历史研究，未独立验证。
+ 
++### Qlib 回测与新闻复核
++
++已有环境可直接运行以下命令。新环境在 macOS 上需要先用 `brew install libomp` 安装 LightGBM 依赖，再把 `requirements-qlib.txt` 和 `requirements.txt` 装进同一个 Python 环境。
++
++```bash
++.venv-qlib/bin/python main.py hot_predict --qlib --news
++```
++
++- `--qlib` 通过 Qlib 的 `DatasetH` 和 `LGBModel`、`DEnsembleModel` 拟合模拟净收益。两段分别用各段开始前已结算的数据训练，训练集、内部验证集、测试集以交易日隔离，预测样本不传入标签。输入沿用本地量价因子，前五与原规则使用同一个 A 股 T+1 逐笔模拟。追加实验会出现在盘中对比及明细，训练日期和指标记在 `output/hot_predict/qlib_runs/`。当前股票池和前复权日线有历史偏差，测试期与已有实验重叠。
++- `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
++- 开源资源索引可用于查找因子库和研究框架。[awesome-ai-quant](https://github.com/vicfei/awesome-ai-quant) · [awesome-quant](https://github.com/thuquant/awesome-quant)
++
+ ## 安装
+ 
+ 需要 Python 3.9 及以上（macOS 自带的 python3 即可）。
+diff --git a/main.py b/main.py
+index 92abcb4..1165517 100644
+--- a/main.py
++++ b/main.py
+@@ -777,6 +777,8 @@ def build_parser() -> argparse.ArgumentParser:
+     hp = sub.add_parser("hot_predict", help="盘后预测次日强势和 T+1 盈利，自动回测")
+     hp.add_argument("--refresh", action="store_true", help="更新指数股票池及独立日线缓存")
+     hp.add_argument("--asof", help="仅使用截至该日的数据，如 20261211")
++    hp.add_argument("--news", action="store_true", help="用本地 Ollama 复核盘后新闻和公告，仅当日使用")
++    hp.add_argument("--qlib", action="store_true", help="同口径回测 Qlib LightGBM 和 DoubleEnsemble")
+     sub.add_parser("check", help="测试各数据源是否可用")
+ 
+     f = sub.add_parser("factors", help="复盘各经验因子的次日命中率（校准综合评估权重）")
+diff --git a/quant/hot_predict.py b/quant/hot_predict.py
+index 071ee99..882aa87 100644
+--- a/quant/hot_predict.py
++++ b/quant/hot_predict.py
+@@ -105,10 +105,10 @@ def scores(train, sample, target):
+     return result
+ 
+ 
+-def picks(sample, score):
++def picks(sample, score, count=5):
+     ordered = sample.assign(score=score).sort_values(
+         ["day", "score", "code"], ascending=[True, False, True])
+-    top = ordered.groupby("day").head(5).copy()
++    top = ordered.groupby("day").head(count).copy()
+     top["排名"] = top.groupby("day").cumcount() + 1
+     return top
+ 
+@@ -321,7 +321,9 @@ def run(args, cfg):
+     from .intraday_report import publish
+     intraday = None
+     if len(dates) - df.day.min() >= MIN_HISTORY:
+-        intraday = publish(out, bars, df, dates, page)
++        intraday = publish(out, bars, df, dates, page, news=getattr(args, "news", False),
++                           model=cfg.get("news", {}).get("model", "qwen3.5:latest"),
++                           use_qlib=getattr(args, "qlib", False))
+     else:
+         print("历史长度仅支持原收盘模型，已跳过五日盘中回放。")
+     write_page(page, forecasts, report, bars, dates, comparison, intraday)
+diff --git a/quant/intraday.py b/quant/intraday.py
+index b7d7802..9d3d1f0 100644
+--- a/quant/intraday.py
++++ b/quant/intraday.py
+@@ -148,7 +148,7 @@ def by_market(train, sample):
+     return result
+ 
+ 
+-def rank_rules(train, sample, rules=RULES):
++def rank_rules(train, sample, rules=RULES, count=5):
+     """同一信号时点计算排名。模型只拟合已走完五个可卖日的样本。"""
+     fit = train.dropna(subset=["hit", "utility"])
+     if fit.empty or sample.empty:
+@@ -167,7 +167,7 @@ def rank_rules(train, sample, rules=RULES):
+                                                  random_state=42)
+             model.fit(fit[INPUTS], fit[key])
+             scores[name] = model.predict(sample[INPUTS])
+-    return {name: picks(sample, scores[name]) for name in rules}
++    return {name: picks(sample, scores[name], count) for name in rules}
+ 
+ 
+ def stats(rows):
+@@ -194,7 +194,7 @@ def stats(rows):
+             "最差单笔%": 100*pnl.min(), "综合分": 100*rows.utility.fillna(0).mean()}
+ 
+ 
+-def evaluate(f, dates):
++def evaluate(f, dates, watch_count=5, qlib_dir=None):
+     last = len(dates) - 1
+     test = last - GAP - TEST + 1
+     valid = test - GAP - VALID
+@@ -207,6 +207,11 @@ def evaluate(f, dates):
+         if sample.day.nunique() != size:
+             raise SystemExit("盘中回放期间缺少交易日")
+         results = rank_rules(train, sample, [*RULES, EXTRA])
++        if qlib_dir is not None:
++            from .qlib_model import predict
++            scores = predict(train, sample, INPUTS + FACTORS, qlib_dir, GAP)
++            for name, score in scores.items():
++                results[name] = picks(sample, score)
+         for name, rows in {POOL: sample, **results}.items():
+             records.append(dict(阶段=label, 规则=name, 开始=dates[first], 结束=dates[first+size-1],
+                                 **stats(rows)))
+@@ -215,6 +220,6 @@ def evaluate(f, dates):
+         if label == "验证":
+             winner = max((r for r in records if r["规则"] in RULES), key=lambda r: r["综合分"])["规则"]
+     # 单独记录追加实验的前五，只用于今后的逐日跟踪，不把它作为验证期赢家。
+-    live = rank_rules(f[f.day <= last-GAP], f[f.day == last], [EXTRA])[EXTRA]
++    live = rank_rules(f[f.day <= last-GAP], f[f.day == last], [EXTRA], count=watch_count)[EXTRA]
+     live = live.assign(规则=EXTRA)
+     return pd.DataFrame(records), pd.concat(history), live, winner
+diff --git a/quant/intraday_report.py b/quant/intraday_report.py
+index d82f8c7..264a350 100644
+--- a/quant/intraday_report.py
++++ b/quant/intraday_report.py
+@@ -1,7 +1,6 @@
+ """同一份盘后行情的盘中机会、持仓风险及逐笔回放。"""
+ from html import escape
+ 
+-
+ from .data import market_prefix
+ from .intraday import EXTRA, POOL, evaluate, prepare
+ from .swing_report import spark
+@@ -19,7 +18,7 @@ def comparison(summary, winner, phase):
+ <tbody>{''.join(rows)}</tbody></table></section>"""
+ 
+ 
+-def write_page(path, summary, live, winner, bars, dates, legacy):
++def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None):
+     test = summary[summary.阶段 == "测试"].set_index("规则")
+     valid = summary[summary.阶段 == "验证"].iloc[0]
+     chosen, study, pool = test.loc[winner], test.loc[EXTRA], test.loc[POOL]
+@@ -37,6 +36,8 @@ def write_page(path, summary, live, winner, bars, dates, legacy):
+         vals = "".join(f"<td>{study[c]:.2f}%</td>" for c in cols)
+         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
+     stamp = dates[-1].strftime("%Y%m%d")
++    extra = news_block(reviewed, stamp) if reviewed else ""
++    heading = "消息复核后前五" if reviewed else "市场分组实验前五"
+     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1"><title>盘中观察 · {dates[-1]:%Y-%m-%d}</title>
+ <style>
+@@ -53,11 +54,12 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
+ <h1>盘中上涨机会 · 仅作模拟跟踪</h1>
+ <aside>原先选出的「{winner}」在测试期单笔净均值 {chosen['单笔净均值%']:+.2f}%，同期候选池 {pool['单笔净均值%']:+.2f}%。
+ 下表「市场分组」是看过首轮结果后增加的实验，单笔净均值 {study['单笔净均值%']:+.2f}%，尚未独立验证。</aside>
+-<h2>下个交易日 · 市场分组实验前五</h2>
++{extra}
++<h2>下个交易日 · {heading}</h2>
+ <p>近五日平均上涨家数占比 {live.breadth.iloc[0]:.1%}。观察条件在收盘后固定。仅在次日开盘严格低于上限时按开盘价模拟买入，未满足不补选。股票名可查看东方财富行情。</p>
+ <section><table><thead><tr><th>观察股</th><th>收盘 / 元</th><th>今日</th><th>近 5 日</th><th>量比</th><th>开盘条件 / 元</th><th>近 20 日</th></tr></thead>
+ <tbody>{''.join(cards)}</tbody></table></section>
+-<h2>盘中最高价相对买入价涨了多少</h2>
++<h2>原量化规则 · 盘中最高价相对买入价涨了多少</h2>
+ <p>测试信号日 {study.开始:%Y-%m-%d} 至 {study.结束:%Y-%m-%d}。市场分组共 {study.信号} 个信号，模拟买入 {study.开盘成交} 笔。
+ 各期限按该段行情完整的笔数计算。三日、五日统计从首个可卖日起累计，排除买入日。</p>
+ <section><table><thead><tr><th>观察时段</th><th>有效笔数</th><th>高于买入价</th><th>达到 1%</th><th>达到 2%</th>
+@@ -74,14 +76,21 @@ details,footer{{margin-top:18px}}footer{{border-top:1px solid #c0d4cb;padding-to
+ 若无法判断日内高低顺序，按先到低点估计浮亏。日线无法确保实际成交。</p>
+ <p>首轮五种规则只按验证期综合分选一项。综合分奖励在 1、3、5 个可卖日内涨到 1% 和 2%，扣除深度浮亏惩罚，计入模拟净收益。
+ 市场分组另用 23 个量价因子，按上涨家数占比匹配历史权重。参照
+-<a href="https://github.com/microsoft/qlib/blob/main/qlib/contrib/data/loader.py">Qlib Alpha158</a> 的公开公式，未使用大模型或新闻。
++<a href="https://github.com/microsoft/qlib/blob/main/qlib/contrib/data/loader.py">Qlib Alpha158</a> 的公开公式，历史回放未使用大模型或新闻。
+ 使用当前主板股票池与前复权日线，有幸存者偏差。信号可重叠，未模拟资金占用。</p></details>
+ <footer><a href="盘中对比_{stamp}.csv">全部统计</a>　<a href="盘中明细_{stamp}.csv">逐笔回放</a>　
+-<a href="盘中观察_{stamp}.csv">观察名单</a>　<a href="{escape(legacy.name)}">原收盘模型报告</a></footer></body></html>""", encoding="utf-8")
++<a href="盘中观察_{stamp}.csv">原量化名单</a>　<a href="{escape(legacy.name)}">原收盘模型报告</a></footer></body></html>""", encoding="utf-8")
+ 
+ 
+-def publish(out, bars, base, dates, legacy):
+-    summary, history, live, winner = evaluate(prepare(bars, base, dates), dates)
++def publish(out, bars, base, dates, legacy, news=False, model="qwen3.5:latest", use_qlib=False):
++    summary, history, live, winner = evaluate(prepare(bars, base, dates), dates,
++                                             watch_count=10 if news else 5,
++                                             qlib_dir=out / "qlib_runs" if use_qlib else None)
++    reviewed = None
++    if news:
++        from .news import review_live
++        reviewed = review_live(out, bars, live, dates[-1], model)
++    live = live.head(5)
+     stamp = dates[-1].strftime("%Y%m%d")
+     keys = dict(date="信号日", code="代码", name="名称", close="收盘", r1="涨幅", r5="五日涨幅",
+                 volume_ratio="量比", cap="开盘上限不含", breadth="五日市场上涨占比")
+@@ -99,4 +108,40 @@ def publish(out, bars, base, dates, legacy):
+     print(f"盘中观察 · 追加实验，首个可卖日曾涨 2% 占 {test['次日达2%']:.1f}%，"
+           f"模拟单笔净均值 {test['单笔净均值%']:+.2f}%，仅供跟踪。")
+     print(page)
++    if reviewed:
++        combined = out / f"消息观察_{stamp}.html"
++        write_page(combined, summary, reviewed[0].head(5), winner, bars, dates, legacy, reviewed)
++        print(combined)
+     return page
++
++
++def news_block(reviewed, stamp):
++    ranked, info, snapshot = reviewed
++    links = []
++    for item in info["资料"]:
++        num = item["编号"]
++        sent = "提交模型" if num in info["送审编号"] else "存档"
++        links.append(f'<li id="item{num}">{escape(item["时间"])} · {escape(item["代码"])} · '
++                     f'{escape(item["来源"])} · {sent}　<a href="{escape(item["链接"])}" '
++                     f'target="_blank" rel="noopener">{escape(item["标题"])}</a></li>')
++    changes = []
++    for _, r in ranked.iterrows():
++        ref = f' <a href="#item{r.依据编号}">#{r.依据编号}</a>' if r.依据编号 else ""
++        changes.append(f"<tr><td>{escape(r['name'])}</td><td>{r.原排名}</td><td>{r.排名}</td>"
++                       f"<td>{r.调整:+d}</td><td>{escape(r.消息)}{ref}</td></tr>")
++    unavailable = "、".join(info["数据缺失"])
++    status = escape(info["状态"])
++    status += " · " + (escape(info["风格"]) if status == "已复核" else "保留量化原排名")
++    return f"""<h2>消息复核 · {status}</h2>
++<p>截至 {escape(info['时点'])}，采集 {len(links)} 条，选取 {len(info["送审编号"])} 条。模型为本机 {escape(info['模型'])}。
++{escape(info['市场依据'])} {('来源异常 ' + escape(unavailable)) if unavailable else ''}</p>
++<aside>行情回放仅适用于原量化规则。消息调整从本期开始记录，尚无历史业绩。未取得消息不代表没有风险。</aside>
++<details open><summary>原量化前十与复核后顺序</summary>
++<section><table><thead><tr><th>股票</th><th>原排名</th><th>复核排名</th><th>调整分</th><th>事件</th></tr></thead>
++<tbody>{''.join(changes)}</tbody></table></section>
++<p>原名次减调整分后越小越靠前，同分保留原顺序。防守时五日涨幅超过 8% 或量比超过 2 扣 2 分。
++进取时当日涨幅为正且不超过 4%、五日涨幅不超过 8%、量比大于 1 且不超过 2 加 1 分。通过标题核对的利好加 2 分、风险扣 3 分，风险优先。</p></details>
++<details><summary>查阅消息来源与时间</summary><p>东方财富公司公告近七天、个股新闻近三天、财联社当日快讯。
++检索只覆盖部分报道，财联社链接指向电报列表。模型读取标题和摘要。</p><ol>{''.join(links)}</ol>
++<a href="{snapshot.name}">本次消息快照</a>　<a href="消息复核_{stamp}.csv">全部复核排名</a>　
++<a href="盘中观察_{stamp}.html">未调整的量化前五</a></details>"""
+diff --git a/quant/news.py b/quant/news.py
+index 7c1a6bd..e2699fe 100644
+--- a/quant/news.py
++++ b/quant/news.py
+@@ -35,7 +35,7 @@ def clean(value):
+ 
+ 
+ def articles(code, name):
+-    keyword = {"uid": "", "keyword": code, "type": ["cmsArticleWebOld"], "client": "web",
++    keyword = {"uid": "", "keyword": name.replace(" ", ""), "type": ["cmsArticleWebOld"], "client": "web",
+                "clientType": "web", "clientVersion": "curr", "param": {"cmsArticleWebOld": {
+                    "searchScope": "default", "sort": "default", "pageIndex": 1,
+                    "pageSize": 10, "preTag": "<em>", "postTag": "</em>"}}}
+@@ -132,3 +132,105 @@ def local_model(payload, model=MODEL):
+                                 timeout=(3, 120), allow_redirects=False)
+         response.raise_for_status()
+         return json.loads(response.json()["message"]["content"])
++
++
++def analyze(live, breadth, model=MODEL):
++    """先筛选时点及公司，再交给模型。未传给模型的报道不能被引用。"""
++    names = dict(zip(live.code, live.name))
++    cutoff, items, failures = collect(names)
++    if cutoff.date() != live.date.iloc[0].date():
++        raise ValueError("新闻抓取日期与信号日不同")
++    context = []
++    for code in [MARKET, *names]:
++        events = [r for r in items if r["代码"] == code]
++        if code != MARKET:
++            events.sort(key=lambda r: (not bool(RISK.search(r["标题"]) or GOOD.search(r["标题"])),
++                                       r["来源"] != "公司公告",
++                                       names[code].replace(" ", "") not in r["标题"].replace(" ", "")))
++        for item in events[:12 if code == MARKET else 4]:
++            context.append({k: v for k, v in item.items() if k != "链接"})
++    payload = {"时点": cutoff.strftime("%Y-%m-%d"), "主板当日上涨占比": f"{breadth:.1%}",
++               "主板近五日平均上涨占比": f"{live.breadth.iloc[0]:.1%}", "候选": names, "资料": context}
++    review = {"时点": cutoff.isoformat(), "模型": model, "数据缺失": failures, "资料": items,
++              "送审编号": [x["编号"] for x in context], "行情": {k: v for k, v in payload.items() if k != "资料"},
++              "风格": "均衡", "市场依据": "", "事件": {}, "状态": "未取得有效资料"}
++    if not context:
++        return review
++    try:
++        answer = local_model(payload, model)
++        if answer["风格"] not in ("进取", "均衡", "防守") or not isinstance(answer["事件"], list):
++            raise ValueError("格式错误")
++        events = {}
++        for event in answer["事件"]:
++            if not isinstance(event, dict):
++                continue
++            code, label = event.get("代码"), event.get("影响")
++            source = next((x for x in context if x["编号"] == event.get("编号") and x["代码"] == code), None)
++            if not source or code not in names or label not in ("风险", "利好"):
++                continue
++            # 来源必须匹配公司，并有明确的事件文字。忽略不受支持的解读。
++            text = source["标题"]
++            if source["来源"] != "公司公告" and names[code].replace(" ", "") not in text.replace(" ", ""):
++                continue
++            if not (RISK if label == "风险" else GOOD).search(text):
++                continue
++            if code not in events or label == "风险":
++                events[code] = {"影响": label, "编号": source["编号"]}
++        review.update(风格=answer["风格"], 市场依据=clean(answer["市场依据"])[:150],
++                      事件=events, 状态="已复核")
++    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
++        review["状态"] = f"本地模型未完成复核（{type(exc).__name__}）"
++    return review
++
++
++def rerank(live, review):
++    """只在当期候选内调整名次。无有效推理时保持原榜。"""
++    ranked = live.copy()
++    ranked["原排名"] = ranked.排名
++    ranked["消息"] = "未标记实质事件"
++    ranked["调整"] = 0
++    ranked["依据编号"] = ""
++    if review["状态"] == "已复核":
++        for i, row in ranked.iterrows():
++            info = review["事件"].get(row.code)
++            if info:
++                ranked.loc[i, "消息"] = info["影响"]
++                ranked.loc[i, "依据编号"] = str(info["编号"])
++                ranked.loc[i, "调整"] = 2 if info["影响"] == "利好" else -3
++            elif row.code not in {r["代码"] for r in review["资料"]}:
++                ranked.loc[i, "消息"] = "未取得相关消息"
++            if review["风格"] == "防守" and (row.r5 > .08 or row.volume_ratio > 2):
++                ranked.loc[i, "调整"] -= 2
++            elif review["风格"] == "进取" and 0 < row.r1 <= .04 and row.r5 <= .08 and 1 < row.volume_ratio <= 2:
++                ranked.loc[i, "调整"] += 1
++    else:
++        ranked["消息"] = "未复核"
++    ranked["排序值"] = ranked.原排名 - ranked.调整
++    ranked = ranked.sort_values(["排序值", "原排名"])
++    ranked["排名"] = range(1, len(ranked)+1)
++    return ranked
++
++
++def review_live(out, bars, candidates, day, model):
++    """生成独立的消息快照，不允许用今日消息重算历史名单。"""
++    if day.date() != now_cn().date():
++        print("历史日或行情过期，跳过消息复核。")
++        return None
++    close = bars.pivot(index="date", columns="code", values="close").sort_index()
++    change = close.iloc[-1] / close.iloc[-2] - 1
++    active = bars[bars.date == day].set_index("code").volume.gt(0)
++    breadth = (change[active.reindex(change.index, fill_value=False)].dropna() > 0).mean()
++    result = analyze(candidates, breadth, model)
++    ranked = rerank(candidates, result)
++    stamp = day.strftime("%Y%m%d")
++    columns = ["code", "name", "原排名", "排名", "消息", "依据编号", "调整", "close", "cap"]
++    table = ranked[columns].rename(columns={"code": "代码", "name": "名称", "close": "收盘",
++                                            "cap": "模拟开盘上限不含"})
++    table.to_csv(out / f"消息复核_{stamp}.csv", index=False, encoding="utf-8-sig")
++    result["复核排名"] = table.to_dict("records")
++    ident = result["时点"][:19].replace(":", "").replace("-", "")
++    snapshot = out / f"消息快照_{ident}.json"
++    snapshot.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
++    print(f"消息复核 · {result['状态']} · {len(result['资料'])} 条资料 · {result['风格']}。"
++          f"资料源异常 {len(result['数据缺失'])} 项。")
++    return ranked, result, snapshot
+diff --git a/tests/test_intraday.py b/tests/test_intraday.py
+index 668ebf2..f5d5e0e 100644
+--- a/tests/test_intraday.py
++++ b/tests/test_intraday.py
+@@ -63,9 +63,9 @@ def test_walk_forward_and_feature_cutoff(monkeypatch):
+                                   partial[cols].reset_index(drop=True))
+     rank = model.rank_rules
+ 
+-    def check(train, sample, rules):
++    def check(train, sample, rules, count=5):
+         assert train.day.max()+model.GAP <= sample.day.min()
+-        return rank(train, sample, rules)
++        return rank(train, sample, rules, count)
+ 
+     monkeypatch.setattr(model, "rank_rules", check)
+     report, history, live, winner = model.evaluate(full, dates)
