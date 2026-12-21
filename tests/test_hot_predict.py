@@ -114,6 +114,16 @@ def test_identical_target_lists_are_counted_once():
     assert merged.iloc[0].合并分 == 10
 
 
+def test_open_skip_price_rounds_up_to_the_first_unbuyable_tick():
+    from quant.hot_predict import SKIP_OPEN, open_skip_price
+    close = 10.83
+    skip = open_skip_price(close)
+    assert skip == pytest.approx(11.90)
+    assert skip / close - 1 >= SKIP_OPEN
+    assert (skip - 0.01) / close - 1 < SKIP_OPEN
+    assert open_skip_price(12.43) == pytest.approx(13.65)
+
+
 def test_equal_weight_rank_does_not_put_low_risk_first_by_itself():
     from quant.hot_predict import sort_stable
     frame = pd.DataFrame({

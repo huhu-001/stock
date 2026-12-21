@@ -323,6 +323,12 @@ def chosen_book(report):
     return max((row for _, row in picked.iterrows()), key=key)
 
 
+def open_skip_price(close):
+    """开盘达到该价时涨幅已到 9.8%，按分向上取到第一个不买价。"""
+    threshold = float(close) * (1 + SKIP_OPEN)
+    return float(np.ceil(threshold * 100 - 1e-6) / 100)
+
+
 def observation_list(report, forecasts):
     """先用验证期选定规则，测试期只允许否决。"""
     book = chosen_book(report)
@@ -540,22 +546,37 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
         other_top = sort_stable(other_top, "合并分").reset_index(drop=True)
         other_top["排名"] = np.arange(1, len(other_top) + 1)
 
+    buy_day = day + pd.offsets.BDay(1)
+    sell_day = day + pd.offsets.BDay(2)
+
     def candidate_table(frame, show_win_rate):
         lines = []
         for rank, (_, item) in enumerate(frame.iterrows(), 1):
             url = f"https://quote.eastmoney.com/{market_prefix(str(item['code']))}{item['code']}.html"
             win_rate = item.get("支持条件平均测试净胜率%", np.nan)
             win_text = f"{win_rate:.1f}%" if show_win_rate and np.isfinite(win_rate) else "未单独统计"
+            skip = open_skip_price(item["close"])
+            hint = (f"{buy_day:%m月%d日}开盘买；开盘达到{skip:.2f}不买；"
+                    f"{sell_day:%m月%d日}收盘卖；不补仓")
             lines.append(f"<tr><td>{rank}</td><td><a href=\"{url}\" target=\"_blank\" "
                 f"rel=\"noopener noreferrer\">{escape(str(item['name']))}</a> {item['code']}</td>"
                 f"<td>{item['close']:.2f}</td><td>{item['r1']:+.2%}</td><td>{item['r5']:+.2%}</td>"
                 f"<td>{item['支持条件数']}</td><td>{item['合并分']}</td><td>{win_text}</td>"
-                f"<td>{escape(str(item['风险']))}</td><td>{item['综合分']:.1f}</td></tr>")
+                f"<td>{escape(str(item['风险']))}</td><td>{item['综合分']:.1f}</td>"
+                f"<td class=\"hint\">{escape(hint)}</td></tr>")
         return ("<section><table><thead><tr><th>排名</th><th>股票</th><th>收盘价</th>"
                 "<th>当日涨幅</th><th>近五日涨幅</th><th>支持模型数</th><th>合并分</th>"
-                f"<th>历史参考胜率</th><th>风险</th><th>综合分</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
+                "<th>历史参考胜率</th><th>风险</th><th>综合分</th>"
+                f"<th class=\"hint\">提示</th></tr></thead><tbody>{''.join(lines)}</tbody></table></section>")
 
     other_table = candidate_table(other_top, True)
+    if not other_top.empty:
+        other_top = other_top.copy()
+        other_top["买入日"] = buy_day.strftime("%Y-%m-%d")
+        other_top["卖出日"] = sell_day.strftime("%Y-%m-%d")
+        other_top["提示"] = other_top["close"].map(
+            lambda close: (f"{buy_day:%m月%d日}开盘买；开盘达到{open_skip_price(close):.2f}不买；"
+                           f"{sell_day:%m月%d日}收盘卖；不补仓"))
     other_top.to_csv(path.parent / f"其他条件合并前十_{day:%Y%m%d}.csv", index=False, encoding="utf-8-sig")
 
     def source_table(frame):
@@ -600,11 +621,11 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
     path.write_text(f"""<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>HOT · {day:%Y-%m-%d}</title>
 <style>
-body{{margin:0 auto;padding:32px 5%;max-width:1120px;color:#192929;font:15px/1.65 system-ui,sans-serif;font-variant-numeric:tabular-nums}}
+body{{margin:0 auto;padding:32px 5%;max-width:1280px;color:#192929;font:15px/1.65 system-ui,sans-serif;font-variant-numeric:tabular-nums}}
 h1{{font-size:26px;margin:18px 0 6px}}p{{margin:6px 0 16px;color:#536064}}table{{width:100%;border-collapse:collapse}}
 th,td{{text-align:right;padding:10px 8px;border-bottom:1px solid #dce5e3}}th{{font-size:13px;background:#edf5f3;color:#405d58}}
-td:first-child,th:first-child,td:nth-child(2),th:nth-child(2),td:nth-child(6),th:nth-child(6),td:nth-child(7),th:nth-child(7),td:nth-child(8),th:nth-child(8){{text-align:left}}a{{color:#175ba5}}
-.up{{color:#ba3039}}.down{{color:#097653}}section{{overflow:auto;white-space:nowrap}}aside{{border-left:3px solid #c48120;padding:6px 15px;background:#fff9ee}}
+td:first-child,th:first-child,td:nth-child(2),th:nth-child(2),td:nth-child(6),th:nth-child(6),td:nth-child(7),th:nth-child(7),td:nth-child(8),th:nth-child(8),td.hint,th.hint{{text-align:left}}a{{color:#175ba5}}
+.up{{color:#ba3039}}.down{{color:#097653}}section{{overflow:auto;white-space:nowrap}}td.hint{{white-space:normal;min-width:240px}}aside{{border-left:3px solid #c48120;padding:6px 15px;background:#fff9ee}}
 footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14px}}
 </style></head><body>
 <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
@@ -614,7 +635,8 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 每项先在这十只里换成 0 到 1：风险低记 1、中记 0.5、高记 0；涨跌幅绝对值越小越好；其余三项越大越好。
 综合分只用于当次名单内排序，分数会随候选变化，不能跨日期比较，也不是上涨概率。这次重排没有改变入选股票，也还没有用历史留出期验证能否提高收益。
 同一模型在强势和盈利下名单完全相同时只计一次。支持条件数越多，说明该股出现在更多来源名单中。
-风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率。</p>
+风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率。
+提示按收盘模型模拟口径：下一交易日开盘买入，开盘涨幅达到 9.8% 不买，再下一交易日收盘卖出，买进后不补仓。开盘不买价按分向上取到第一个达到 9.8% 的价格。正式名单未通过门槛时，表内提示只供观察。</p>
 <h3>其他模型与量价条件合并前十</h3>
 {other_table}
 {watch}
