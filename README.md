@@ -55,7 +55,7 @@ python3 main.py hot_predict --asof 20261211 # 截至指定日期重算
 .venv-qlib/bin/python main.py hot_predict --refresh --qlib --news
 ```
 
-- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 预测下一交易日收盘是否高于信号日收盘。标签只用到下一交易日收盘。两个模型给出下一交易日收盘上涨概率，按平均概率从高到低写入 `Qlib模型观察_信号日.csv`，不要求当天收涨，也不使用 0.5 分数线。验证和测试的前五收盘上涨率写在 `Qlib收盘上涨回测_信号日.csv`。
+- `--qlib` 通过 Qlib 的 `DatasetH`、`LGBModel` 和 `DEnsembleModel` 预测下一交易日收盘是否高于信号日收盘。标签只用到下一交易日收盘。两个模型给出下一交易日收盘上涨概率，先取平均概率最高的十只，再按风险从低到高写入 `Qlib模型观察_信号日.csv`，页面放在合并前十下面。不要求当天收涨，也不使用 0.5 分数线。验证和测试的前五收盘上涨率写在 `Qlib收盘上涨回测_信号日.csv`。
 - `--news` 在信号日复核东方财富个股新闻、公司公告和财联社快讯，使用本机 Ollama 的 `qwen3.5:latest`，可通过配置项 `news.model` 指定本地模型。只复核市场分组的量化前十，报告 `消息观察_信号日.html` 展示最多五只及消息来源。时间快照可供后续复盘，新闻分支目前只有当期跟踪结果。
 
 运行完成后打开 `output/hot_predict/盘中观察_YYYYMMDD.html`。其中 `YYYYMMDD` 是最近一个有完整日线的信号日。建议在收盘后运行脚本，次日开盘只按报告中的价格带执行人工复核，不在开盘高开超过 3% 时追买。
@@ -257,7 +257,7 @@ python3 main.py factors --min-n 5    # 判定有效的最小命中数（默认 3
 
 ### 收盘后预测
 
-交易日收盘后运行以下命令。加上 `--qlib` 时，用下一交易日收盘是否上涨训练 Qlib LightGBM 与 DoubleEnsemble，并按预测概率把名单写进次日观察页最上面的单独列表。
+交易日收盘后运行以下命令。加上 `--qlib` 时，用下一交易日收盘是否上涨训练 Qlib LightGBM 与 DoubleEnsemble，名单写在合并前十下面。
 
 ```bash
 cd /Users/huhu/claude-workspace/stock

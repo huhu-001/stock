@@ -101,7 +101,7 @@ def write_page(path, summary, live, winner, bars, dates, legacy, reviewed=None,
         matrix.append(f"<tr><td>{label}</td><td>{study[count]}</td>{vals}<td>{pool[cols[-1]]:.2f}%</td></tr>")
     stamp = dates[-1].strftime("%Y%m%d")
     extra = news_block(reviewed, stamp) if reviewed else ""
-    model_tables = model_watch_table(model_live, bars, ex.get("Qlib收盘上涨回测"))
+    model_tables = ""
     heading = "消息复核后前五" if reviewed else "市场分组实验前五"
     if MERGED in set(live.get("规则", [])):
         heading = "三模型合并前五"
