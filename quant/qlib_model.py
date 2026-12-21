@@ -43,6 +43,36 @@ def rank_live(sample, scores, count=10):
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
+def as_up_probability(score):
+    """把模型分数收成上涨概率。LightGBM 二分类本身在 0 到 1；回归分数越界时截到这个区间。"""
+    values = pd.to_numeric(pd.Series(score), errors="coerce")
+    finite = values[np.isfinite(values)]
+    if not finite.empty and (finite.min() < 0 or finite.max() > 1):
+        values = values.clip(0, 1)
+    return values
+
+
+def probability_list(sample, scores, count=10):
+    """全样本先按风险从低到高，同风险再按平均上涨概率从高到低。"""
+    from .hot_predict import risk_label, sort_stable
+    if sample is None or sample.empty or not scores:
+        return pd.DataFrame()
+    frame = sample.copy()
+    columns = []
+    for name, score in scores.items():
+        frame[name] = as_up_probability(pd.Series(score).reindex(sample.index)).to_numpy()
+        columns.append(name)
+    frame["预测概率"] = frame[columns].mean(axis=1)
+    frame = frame[np.isfinite(frame["预测概率"])]
+    if frame.empty:
+        return pd.DataFrame()
+    frame = frame.sort_values(["预测概率", "code"], ascending=[False, True]).head(count)
+    frame["风险"] = [risk_label(row, sample) for _, row in frame.iterrows()]
+    frame = sort_stable(frame, "预测概率")
+    frame["排名"] = np.arange(1, len(frame) + 1)
+    return frame.reset_index(drop=True)
+
+
 def beats_pool(report):
     """两个模型在验证和测试里，前五收盘上涨率都要高于全体。"""
     if report is None or len(report) == 0:

@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from quant.qlib_model import beats_pool, rank_live, split_history
+from quant.qlib_model import beats_pool, probability_list, rank_live, split_history
 
 
 def sample_history():
@@ -48,6 +48,39 @@ def test_qlib_rank_keeps_a_down_day_when_its_score_is_highest():
     score = pd.Series([.9, .2, .3], index=sample.index)
     result = rank_live(sample, {"Qlib LightGBM": score})
     assert result.code.iloc[0] == "000001"
+
+
+def test_qlib_probability_list_puts_the_highest_average_first():
+    sample = pd.DataFrame({
+        "day": [1, 1, 1], "code": ["000001", "000002", "000003"],
+        "r1": [.01, -.02, .03], "r5": [.02, -.01, .04],
+        "volume_ratio": [1.1, .8, 1.4], "position": [.6, .3, .7],
+        "gap": [0., -.01, .01], "ma_gap": [.01, -.02, .02],
+    })
+    scores = {
+        "Qlib LightGBM": pd.Series([.40, .70, .55], index=sample.index),
+        "DoubleEnsemble": pd.Series([.50, .62, .80], index=sample.index),
+    }
+    result = probability_list(sample, scores, count=2)
+    assert result.code.tolist() == ["000002", "000003"]
+    assert result.预测概率.min() > .45
+    assert result.r1.abs().is_monotonic_increasing
+
+
+def test_qlib_probability_list_puts_lower_risk_first():
+    sample = pd.DataFrame({
+        "day": [1, 1], "code": ["000001", "000002"],
+        "r1": [.08, .01], "r5": [-.12, .01],
+        "volume_ratio": [1.1, 1.0], "position": [.6, .6],
+        "gap": [0., 0.], "ma_gap": [.01, .01], "volatility": [.02, .02],
+    })
+    scores = {
+        "Qlib LightGBM": pd.Series([.80, .40], index=sample.index),
+        "DoubleEnsemble": pd.Series([.80, .40], index=sample.index),
+    }
+    result = probability_list(sample, scores, count=2)
+    assert result.code.tolist() == ["000002", "000001"]
+    assert result.风险.tolist() == ["低", "高"]
 
 
 def test_qlib_list_requires_both_models_to_beat_the_pool():
