@@ -18,6 +18,8 @@
   python3 main.py market                              # 市场情绪温度（涨跌停/封板率/连板/升贴水/主线）
   python3 main.py factors                             # 复盘各经验因子的次日命中率（校准综合评估权重）
   python3 main.py auction                             # 次日 9:25 后：竞价验证昨日选股
+  python3 main.py rally --refresh                     # 14:30 尾盘买、次日冲高卖，单独出表
+  python3 main.py rally --watch                       # 次日盯盘，冲高就卖
   加 --demo 可使用离线模拟数据体验全部功能
 """
 from __future__ import annotations
@@ -774,6 +776,11 @@ def build_parser() -> argparse.ArgumentParser:
     ov.add_argument("--refresh", action="store_true", help="更新新浪 15 分钟线")
     ov.add_argument("--swing", action="store_true", help="比较持有 1 至 3 个交易日及提前退出策略")
     ov.add_argument("--asof", help="按给定信号日回放，如 20261211")
+    ry = sub.add_parser("rally", help="14:30 尾盘买入，次日冲高卖出，单独出表")
+    ry.add_argument("--refresh", action="store_true", help="更新新浪 15 分钟线")
+    ry.add_argument("--watch", action="store_true", help="次日盯盘：冲高卖出，未触发则 14:30 卖")
+    ry.add_argument("--once", action="store_true", help="盯盘只检查一次")
+    ry.add_argument("--asof", help="按给定信号日回放，如 20261222")
     hp = sub.add_parser("hot_predict", help="盘后预测次日强势和 T+1 盈利，自动回测")
     hp.add_argument("--refresh", action="store_true", help="更新指数股票池及独立日线缓存")
     hp.add_argument("--asof", help="仅使用截至该日的数据，如 20261211")
@@ -803,6 +810,9 @@ def main(argv=None):
         return run(args, cfg)
     if args.cmd == "overnight":
         from quant.overnight import run
+        return run(args, cfg)
+    if args.cmd == "rally":
+        from quant.rally import run
         return run(args, cfg)
     if args.cmd == "hot_predict":
         from quant.hot_predict import run

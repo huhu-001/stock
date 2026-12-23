@@ -1,0 +1,68 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>尾盘冲高隔夜</title>
+<style>body{max-width:1100px;margin:auto;padding:24px;font:15px/1.7 system-ui;color:#183231}
+h1{font-size:24px}h2{font-size:18px}section{overflow:auto}table{width:100%;border-collapse:collapse}
+td,th{text-align:right;padding:10px 8px;border-bottom:1px solid #dae5df}
+th{background:#edf5ef}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}
+a{color:#185fa4}strong{color:#a14620}</style>
+<h1>2026-12-22 · 尾盘买入，次日冲高卖出</h1>
+<p>14:30 截止选股　/　14:45 尾盘买入　/　次日盘中相对买价上涨 2% 就卖　/　未冲高则 14:30 卖</p>
+<strong>验证期扣完成本后单笔均值为负，名单只作对照。 样本外单笔均值未能覆盖成本，仅供观察。</strong>
+<section><table><tr><th>排名</th><th>股票</th><th>买价</th><th>止盈价</th><th>提示</th>
+<th>14:30 价格</th><th>涨幅</th><th>同期量比</th><th>模型分</th></tr>
+<tr><td>1</td><td><a href="https://quote.eastmoney.com/sz002583.html" target="_blank" rel="noopener">海能达</a> 002583</td><td>10.81</td><td>11.03</td><td>次日冲高卖</td><td>11.01</td><td>-2.39%</td><td>9.64×</td><td>63.6</td></tr><tr><td>2</td><td><a href="https://quote.eastmoney.com/sz003021.html" target="_blank" rel="noopener">兆威机电</a> 003021</td><td>114.73</td><td>117.03</td><td>次日冲高卖</td><td>115.23</td><td>+4.75%</td><td>2.30×</td><td>56.9</td></tr><tr><td>3</td><td><a href="https://quote.eastmoney.com/sz002065.html" target="_blank" rel="noopener">东华软件</a> 002065</td><td>6.22</td><td>6.35</td><td>次日冲高卖</td><td>6.22</td><td>-3.72%</td><td>0.67×</td><td>54.6</td></tr><tr><td>4</td><td><a href="https://quote.eastmoney.com/sz000062.html" target="_blank" rel="noopener">深圳华强</a> 000062</td><td>21.27</td><td>21.70</td><td>次日冲高卖</td><td>21.28</td><td>-4.49%</td><td>0.65×</td><td>54.3</td></tr><tr><td>5</td><td><a href="https://quote.eastmoney.com/sh600171.html" target="_blank" rel="noopener">上海贝岭</a> 600171</td><td>25.43</td><td>25.94</td><td>次日冲高卖</td><td>25.87</td><td>+3.98%</td><td>1.84×</td><td>54.2</td></tr></table></section>
+<h2>样本外信号日 11/24 至 12/21</h2><section><table class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>卖点</th>
+      <th>信号</th>
+      <th>结算</th>
+      <th>胜率</th>
+      <th>平均净收益</th>
+      <th>最差单笔</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>验证</th>
+      <td>1日止盈2%</td>
+      <td>85</td>
+      <td>75</td>
+      <td>50.67%</td>
+      <td>-1.07%</td>
+      <td>-9.48%</td>
+    </tr>
+    <tr>
+      <th>验证固定</th>
+      <td>1日固定</td>
+      <td>85</td>
+      <td>73</td>
+      <td>52.05%</td>
+      <td>-0.59%</td>
+      <td>-9.48%</td>
+    </tr>
+    <tr>
+      <th>测试</th>
+      <td>1日止盈2%</td>
+      <td>90</td>
+      <td>73</td>
+      <td>43.84%</td>
+      <td>-0.54%</td>
+      <td>-6.84%</td>
+    </tr>
+    <tr>
+      <th>同期候选</th>
+      <td>1日止盈2%</td>
+      <td>9105</td>
+      <td>8599</td>
+      <td>46.27%</td>
+      <td>-0.06%</td>
+      <td>-9.09%</td>
+    </tr>
+  </tbody>
+</table></section>
+<p>模型分只用于排序。卖出规则固定为次日冲高 2%，不按测试期改规则。
+上涨占比低于 25% 时空仓。按 15 分钟收盘价模拟，触发后下一根收盘卖出，扣除往返 0.20%。
+止盈价在 14:45 成交前按 14:30 价格估算，成交后按买价重算。跳空高开达到止盈价按当时价格卖。
+未复权、当前成分股、近涨停买不进都会影响结果。仅供研究，不下单。</p></html>

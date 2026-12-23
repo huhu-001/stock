@@ -375,17 +375,16 @@ def _scale_low(series):
     return ((hi - values) / (hi - lo)).fillna(0.0)
 
 
-def sort_stable(frame, score_col):
-    """风险和其他展示指标等权打分，综合分高的在前。"""
+def sort_stable(frame, score_col, swing=True):
+    """等权打分，综合分高的在前。合并前十不用当日或近五日涨跌幅绝对值。"""
     if frame is None or frame.empty:
         return frame
     ordered = frame.copy()
-    parts = [
-        ordered["风险"].map({"低": 1.0, "中": 0.5, "高": 0.0}).fillna(0.0),
-        _scale_low(ordered["r1"].abs()),
-    ]
-    if "r5" in ordered:
-        parts.append(_scale_low(ordered["r5"].abs()))
+    parts = [ordered["风险"].map({"低": 1.0, "中": 0.5, "高": 0.0}).fillna(0.0)]
+    if swing:
+        parts.append(_scale_low(ordered["r1"].abs()))
+        if "r5" in ordered:
+            parts.append(_scale_low(ordered["r5"].abs()))
     if "支持条件数" in ordered:
         parts.append(_scale_high(ordered["支持条件数"]))
     parts.append(_scale_high(ordered[score_col]))
@@ -543,7 +542,7 @@ def write_page(path, names, report, bars, dates, comparison, intraday=None, all_
     ranked_once = unique_model_lists(all_ranked)
     other_top = merge_rankings(ranked_once, ["目标", "模型"])
     if not other_top.empty:
-        other_top = sort_stable(other_top, "合并分").reset_index(drop=True)
+        other_top = sort_stable(other_top, "合并分", swing=False).reset_index(drop=True)
         other_top["排名"] = np.arange(1, len(other_top) + 1)
 
     buy_day = day + pd.offsets.BDay(1)
@@ -631,11 +630,10 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 <h1>{day:%Y 年 %m 月 %d 日}收盘 · 次日观察</h1>
 {link}
 <h2>候选前十</h2>
-<p>其他模型和量价条件的前十按名次积分合并后，再按风险、当日涨跌幅绝对值、近五日涨跌幅绝对值、支持模型数、合并分、历史参考胜率六项等权打分，综合分高的在前。
-每项先在这十只里换成 0 到 1：风险低记 1、中记 0.5、高记 0；涨跌幅绝对值越小越好；其余三项越大越好。
-综合分只用于当次名单内排序，分数会随候选变化，不能跨日期比较，也不是上涨概率。这次重排没有改变入选股票，也还没有用历史留出期验证能否提高收益。
+<p>其他模型和量价条件的前十按名次积分合并后，再按综合分从高到低排列。
+综合分按风险、支持模型数、合并分、历史参考胜率四项等权计算。当日涨跌幅和近五日涨跌幅只展示，不参与排序，涨跌幅小不算更安全。综合分不能跨日期比较，也不是上涨概率。
 同一模型在强势和盈利下名单完全相同时只计一次。支持条件数越多，说明该股出现在更多来源名单中。
-风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率。
+风险标签只是行情特征提示，不是上涨概率。历史参考胜率是对应规则在测试期的净胜率，不是单只股票的上涨概率。这项综合排序还没有用历史留出期验证能否提高收益。
 提示按收盘模型模拟口径：下一交易日开盘买入，开盘涨幅达到 9.8% 不买，再下一交易日收盘卖出，买进后不补仓。开盘不买价按分向上取到第一个达到 9.8% 的价格。正式名单未通过门槛时，表内提示只供观察。</p>
 <h3>其他模型与量价条件合并前十</h3>
 {other_table}

@@ -124,6 +124,23 @@ def test_open_skip_price_rounds_up_to_the_first_unbuyable_tick():
     assert open_skip_price(12.43) == pytest.approx(13.65)
 
 
+def test_merge_table_sorts_by_equal_weight_score_not_win_rate_alone():
+    from quant.hot_predict import sort_stable
+    frame = pd.DataFrame({
+        "code": ["000001", "000002", "000003"],
+        "name": ["低胜率高综合分", "同胜率低综合分", "同胜率高综合分"],
+        "r1": [.02, .03, .01],
+        "r5": [.03, .04, .02],
+        "支持条件数": [3, 1, 1],
+        "合并分": [20, 10, 9],
+        "支持条件平均测试净胜率%": [44.5, 48.7, 48.7],
+        "风险": ["中", "高", "高"],
+    })
+    ordered = sort_stable(frame, "合并分", swing=False)
+    assert ordered.code.tolist()[0] == "000001"
+    assert ordered["支持条件平均测试净胜率%"].iloc[0] < ordered["支持条件平均测试净胜率%"].max()
+
+
 def test_equal_weight_rank_does_not_put_low_risk_first_by_itself():
     from quant.hot_predict import sort_stable
     frame = pd.DataFrame({
@@ -136,9 +153,25 @@ def test_equal_weight_rank_does_not_put_low_risk_first_by_itself():
         "支持条件平均测试净胜率%": [44.5, 48.0],
         "风险": ["低", "中"],
     })
-    ordered = sort_stable(frame, "合并分")
+    ordered = sort_stable(frame, "合并分", swing=False)
     assert ordered.code.tolist() == ["000002", "000001"]
     assert ordered.综合分.iloc[0] > ordered.综合分.iloc[1]
+
+
+def test_small_daily_move_is_not_a_ranking_basis():
+    from quant.hot_predict import sort_stable
+    frame = pd.DataFrame({
+        "code": ["000001", "000002"],
+        "name": ["当天几乎没动", "当天波动更大"],
+        "r1": [-.019, .08],
+        "r5": [.02, .03],
+        "支持条件数": [1, 3],
+        "合并分": [10, 20],
+        "支持条件平均测试净胜率%": [44.5, 48.0],
+        "风险": ["中", "中"],
+    })
+    ordered = sort_stable(frame, "合并分", swing=False)
+    assert ordered.code.tolist() == ["000002", "000001"]
 
 
 def test_rank_merge_rewards_consensus_and_limits_to_ten():
@@ -293,3 +326,19 @@ def test_merged_rankings_include_merged_position():
     merged = merge_rankings(frame, ["模型"])
     assert merged.code.tolist() == ["b", "a", "c"]
     assert merged.排名.tolist() == [1, 2, 3]
+
+
+def test_research_only_top_one():
+    from scripts.track_r20 import select_one
+    data = pd.DataFrame({"排名": range(1, 11), "code": [f"{i:06d}" for i in range(10)],
+                         "name": "测试", "风险": "中", "close": 10.,
+                         "r20": [-.8, .6, .6] + [0.] * 7})
+    data["date"] = "2026-12-23"
+    data["提示"] = "不应导出"
+    selected = select_one(data)
+    assert selected.code.tolist() == ["000001"]
+    assert selected.原榜位置.tolist() == [2]
+    assert "提示" not in selected
+    assert data.排名.tolist() == list(range(1, 11))
+    data.loc[0, "r20"] = float("nan")
+    assert select_one(data).empty
