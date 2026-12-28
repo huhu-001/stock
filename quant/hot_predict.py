@@ -15,17 +15,18 @@ from .timeutil import last_close_time
 # 个股日线因子。尾盘和盘中策略共用这一列，不要把只在本模块生成的情绪列加进来。
 FEATURES = ["r1", "r3", "r5", "r20", "volatility", "volume_ratio", "position",
             "gap", "range", "breakout", "liquidity", "relative"]
+TECHNICAL = ["macd_dif", "macd_dea", "macd_hist"]
 SENTIMENT = ["breadth", "limit_up", "broken",
              "r1_breadth", "volume_breadth", "r1_limit", "volume_limit",
              "r1_broken", "volume_broken"]
-# General close and intraday rules use the base feature list.
-MODEL_FEATURES = list(FEATURES)
+# 收盘逻辑回归使用原 12 因子加 MACD。尾盘和盘中仍只用 FEATURES。
+MODEL_FEATURES = FEATURES + TECHNICAL
 TARGETS = {"强势": "next_return", "盈利": "marked_net", "收涨": "next_return"}
 LABEL_CUT = {"强势": .05, "盈利": 0., "收涨": 0.}
 TARGET_FEATURES = {
-    "强势": FEATURES + SENTIMENT[3:],
-    "盈利": list(FEATURES),
-    "收涨": list(FEATURES),
+    "强势": MODEL_FEATURES + SENTIMENT[3:],
+    "盈利": list(MODEL_FEATURES),
+    "收涨": list(MODEL_FEATURES),
 }
 COST = 0.002
 SKIP_OPEN = 0.098
@@ -97,6 +98,18 @@ def attach_raw(bars, folder):
     keep = raw[["code", "date", "raw_high", "raw_close", "raw_prev"]]
     keep = keep.drop_duplicates(["code", "date"], keep="last")
     return bars.merge(keep, on=["code", "date"], how="left")
+
+
+def add_technical(df):
+    """按个股计算 MACD，只用当日及以前的收盘价。"""
+    grouped = df.groupby("code", sort=False)
+    ema_fast = grouped.close.transform(lambda x: x.ewm(span=12, adjust=False).mean())
+    ema_slow = grouped.close.transform(lambda x: x.ewm(span=26, adjust=False).mean())
+    df["macd_dif"] = ema_fast - ema_slow
+    df["macd_dea"] = df.groupby("code", sort=False).macd_dif.transform(
+        lambda x: x.ewm(span=9, adjust=False).mean())
+    df["macd_hist"] = 2 * (df.macd_dif - df.macd_dea)
+    return df
 
 
 def limit_up_price(prev, ratio=1.1):
@@ -173,6 +186,7 @@ def panel(bars):
     df["breakout"] = c / g.high.transform(lambda x: x.shift().rolling(20).max()) - 1
     df["liquidity"] = np.log(df.amount.clip(lower=1))
     df["relative"] = df.r1 - df.groupby("day").r1.transform("median")
+    add_technical(df)
     add_sentiment(df, prev)
 
     # 停牌不能跳到复牌日成交。开盘近涨停、卖出日收于近跌停时不假设成交。
@@ -212,6 +226,7 @@ def scores(train, sample, target, columns=None):
     result["放量波动"] = ranks.volatility + ranks.volume_ratio
     result["短线反转"] = -sample.r1
     result["追涨"] = sample.r1
+    result["MACD"] = sample.macd_hist
     return result
 
 
@@ -280,13 +295,13 @@ def evaluate(df, dates):
     end = len(dates) - 1
     test_start = end - 41
     valid_start = test_start - 42
-    if valid_start - df.day.min() < 62 or df.empty:
-        raise SystemExit("历史不足，请补充至少 205 个交易日")
     train = df[df.day < valid_start - 2]
     valid = df[df.day.between(valid_start, test_start - 3)]
     fit = df[df.day < test_start - 2]
     test = df[df.day.between(test_start, end - 2)]
     live = df[df.day == end]
+    if df.empty or train.empty:
+        raise SystemExit("训练样本不足，请补充验证期开始前的日线")
     if any(len(part.groupby("day")) != size for part, size in [(valid, 40), (test, 40), (live, 1)]):
         raise SystemExit("评估期存在缺失交易日或无可选股票")
     report, details, forecasts = [], [], []
@@ -639,7 +654,7 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 {other_table}
 {watch}
 <h2>各模型前十</h2>
-<p>下面是合并前的原始名单。名次第 1 记 10 分，第 10 记 1 分。放量波动、短线反转、追涨在强势和盈利下名单相同，上面的合并只计一次。强势、盈利、收涨三份逻辑回归名单不同，分别计分。</p>
+<p>下面是合并前的原始名单。名次第 1 记 10 分，第 10 记 1 分。放量波动、短线反转、追涨、MACD 在强势和盈利下名单相同，上面的合并只计一次。强势、盈利、收涨三份逻辑回归名单不同，分别计分。MACD 按柱值从高到低。</p>
 {sources}
 <h2>强势延续能否改善前五名表现？</h2>
 <p>按信号日分组，每日最多 5 只。次日涨幅与盘中最高涨幅均以信号日收盘为基准。盘中触及 3% 不代表能赚 3%。
@@ -647,7 +662,7 @@ footer{{font-size:13px;color:#526064;border-top:1px solid #ccd7d6;padding-top:14
 <section>{strength}</section>
 <h2>情绪因子滚动验证</h2>
 <p>使用最近三个各 40 个已结算交易日的样本外窗口，每日取前五名，训练数据只取窗口开始前已结算的样本。
-表中是三段指标的均值，净收益变化以原 12 因子为基准。仅强势目标启用六个个股与市场情绪交互因子，盈利和收涨仍使用原 12 因子。数据缓存没有上市日期，无法可靠识别新股无涨跌幅限制日，因此这项因子验证仍需谨慎看待。</p>
+表中是三段指标的均值，净收益变化以原 12 因子为基准。收盘逻辑回归在原 12 因子上加入 MACD。仅强势目标启用六个个股与市场情绪交互因子。数据缓存没有上市日期，无法可靠识别新股无涨跌幅限制日，因此这项因子验证仍需谨慎看待。</p>
 {sentiment_table}
 <p>原放量波动只看波动率和量比。上涨放量要求股价上涨、量比大于 1、收在日内区间上半部。
 上涨股回归用每段开始前已知的数据预测次日涨幅。两项新规则仅供研究，未参与下方选模。

@@ -17,6 +17,17 @@ def history():
     return pd.concat(frames, ignore_index=True)
 
 
+def test_macd_uses_only_current_and_past_bars():
+    bars = history()
+    data, _ = panel(bars)
+    assert data[["macd_dif", "macd_dea", "macd_hist"]].notna().all().all()
+    assert "kdj_j" not in data.columns
+    bars.loc[81, "close"] = bars.close[81] * 1.05
+    changed, _ = panel(bars)
+    cols = ["macd_dif", "macd_dea", "macd_hist"]
+    pd.testing.assert_frame_equal(data.loc[:80, cols], changed.loc[:80, cols])
+
+
 def test_t_plus_one():
     bars = history()
     data, _ = panel(bars)
@@ -33,13 +44,33 @@ def test_t_plus_one():
     assert np.isnan(suspended.loc[80, "net"])
 
 
+def short_history():
+    rng = np.random.default_rng(321)
+    frames = []
+    for i in range(8):
+        close = 30 * (1 + rng.uniform(-.07, .07, 160)).cumprod()
+        frames.append(pd.DataFrame(dict(code=str(i), date=pd.bdate_range("2025-01-01", periods=160),
+                                        open=close*.99, high=close*1.01, low=close*.98, close=close,
+                                        volume=10000, amount=2e8)))
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_evaluate_runs_without_205_day_gate():
+    data, dates = panel(short_history())
+    assert len(dates) < 205
+    report, details, live = evaluate(data, dates)
+    assert len(live) == 15
+    assert details.groupby("目标").size().eq(200).all()
+    assert set(report.阶段) >= {"验证", "测试"}
+
+
 def test_holdout_isolation():
     data, dates = panel(history())
     report, details, live = evaluate(data, dates)
     assert len(live) == 15
     assert details.groupby("目标").size().eq(200).all()
     tested = report[(report.阶段 == "测试") & (report.目标 == "强势")]
-    assert set(tested.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨"}
+    assert set(tested.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨", "MACD"}
     assert details.day.max() == len(dates) - 3
     assert live.net.isna().all()
     data.loc[data.day >= details.day.min(), ["net", "next_return"]] = .08
@@ -90,7 +121,7 @@ def test_all_model_live_returns_top_ten_with_test_win_rate_and_risk_labels():
     data, dates = panel(history())
     report, _, _ = evaluate(data, dates)
     ranked = all_model_live(data, dates, report, count=10)
-    assert set(ranked.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨"}
+    assert set(ranked.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨", "MACD"}
     assert set(ranked.目标) == {"强势", "盈利", "收涨"}
     assert set(ranked[ranked.目标 == "收涨"].模型) == {"逻辑回归"}
     assert ranked.groupby(["目标", "模型"]).size().le(10).all()
