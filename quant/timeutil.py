@@ -1,7 +1,7 @@
-"""A股交易时间工具（北京时间）。节假日未内置，节假日当天仅会多一次无效刷新。"""
+"""A股交易时间工具（北京时间）。内置 2025–2027 年 A 股法定休市日。"""
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 try:
     from zoneinfo import ZoneInfo
@@ -12,13 +12,64 @@ except Exception:  # noqa: BLE001  (极老的 Python 环境)
 
 SESSIONS = [(time(9, 30), time(11, 30)), (time(13, 0), time(15, 0))]
 
+# A 股沪深交易所法定休市日（不含周末），每年休市安排公布后可补充。
+CN_HOLIDAYS: frozenset[date] = frozenset({
+    # 2025
+    date(2025, 1, 1),
+    date(2025, 1, 28), date(2025, 1, 29), date(2025, 1, 30), date(2025, 1, 31),
+    date(2025, 2, 3), date(2025, 2, 4),
+    date(2025, 4, 4),
+    date(2025, 5, 1), date(2025, 5, 2), date(2025, 5, 5),
+    date(2025, 6, 2),
+    date(2025, 10, 1), date(2025, 10, 2), date(2025, 10, 3), date(2025, 10, 6),
+    date(2025, 10, 7), date(2025, 10, 8),
+    # 2026
+    date(2026, 1, 1), date(2026, 1, 2),
+    date(2026, 2, 16), date(2026, 2, 17), date(2026, 2, 18), date(2026, 2, 19),
+    date(2026, 2, 20), date(2026, 2, 23),
+    date(2026, 4, 6),
+    date(2026, 5, 1), date(2026, 5, 4), date(2026, 5, 5),
+    date(2026, 6, 19),
+    date(2026, 9, 25),
+    date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5), date(2026, 10, 6),
+    date(2026, 10, 7),
+    # 2027
+    date(2027, 1, 1),
+    date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9), date(2027, 2, 10),
+    date(2027, 2, 11), date(2027, 2, 12),
+    date(2027, 4, 5),
+    date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+    date(2027, 6, 9),
+    date(2027, 9, 15),
+    date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5), date(2027, 10, 6),
+    date(2027, 10, 7),
+})
+
 
 def now_cn() -> datetime:
     return datetime.now(CN_TZ)
 
 
-def is_trading_day(dt: datetime) -> bool:
-    return dt.weekday() < 5
+def _as_date(dt: date | datetime) -> date:
+    return dt.date() if isinstance(dt, datetime) else dt
+
+
+def is_trading_day(dt: date | datetime) -> bool:
+    d = _as_date(dt)
+    return d.weekday() < 5 and d not in CN_HOLIDAYS
+
+
+def next_trading_day(day: date | datetime, steps: int = 1) -> date:
+    """从指定日期向后推进 steps 个 A 股交易日（跳过周末与法定休市日）。"""
+    if steps < 1:
+        raise ValueError("steps 必须为正整数")
+    cur = _as_date(day)
+    moved = 0
+    while moved < steps:
+        cur += timedelta(days=1)
+        if is_trading_day(cur):
+            moved += 1
+    return cur
 
 
 def is_trading_time(dt: datetime | None = None) -> bool:

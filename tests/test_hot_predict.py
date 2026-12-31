@@ -28,6 +28,25 @@ def test_macd_uses_only_current_and_past_bars():
     pd.testing.assert_frame_equal(data.loc[:80, cols], changed.loc[:80, cols])
 
 
+def test_macd_is_price_scale_invariant():
+    bars = history()
+    scaled = bars.copy()
+    for col in ("open", "high", "low", "close"):
+        scaled[col] = scaled[col] * 10.0
+    a, _ = panel(bars)
+    b, _ = panel(scaled)
+    cols = ["macd_dif", "macd_dea", "macd_hist"]
+    pd.testing.assert_frame_equal(a[cols].reset_index(drop=True), b[cols].reset_index(drop=True))
+
+
+def test_next_trading_day_skips_cn_holidays():
+    from datetime import date
+    from quant.timeutil import next_trading_day
+    assert next_trading_day(date(2026, 12, 30), 1) == date(2026, 12, 31)
+    assert next_trading_day(date(2026, 12, 30), 2) == date(2027, 1, 4)
+    assert next_trading_day(date(2026, 9, 30), 1) == date(2026, 10, 8)
+
+
 def test_t_plus_one():
     bars = history()
     data, _ = panel(bars)
@@ -59,7 +78,7 @@ def test_evaluate_runs_without_205_day_gate():
     data, dates = panel(short_history())
     assert len(dates) < 205
     report, details, live = evaluate(data, dates)
-    assert len(live) == 15
+    assert len(live) == 20
     assert details.groupby("目标").size().eq(200).all()
     assert set(report.阶段) >= {"验证", "测试"}
 
@@ -67,13 +86,14 @@ def test_evaluate_runs_without_205_day_gate():
 def test_holdout_isolation():
     data, dates = panel(history())
     report, details, live = evaluate(data, dates)
-    assert len(live) == 15
+    assert len(live) == 20
     assert details.groupby("目标").size().eq(200).all()
-    tested = report[(report.阶段 == "测试") & (report.目标 == "强势")]
-    assert set(tested.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨", "MACD"}
+    tested = report[(report.阶段 == "测试") & (report.目标 == "风控盈利")]
+    assert set(tested.模型) == {"岭回归", "树模型", "低波缩量", "短线反转", "归一化MACD", "上行弹性"}
+    assert set(report[report.目标 == "集成"].模型) == {"验证优选合并", "验证优选合并(前十)"}
     assert details.day.max() == len(dates) - 3
     assert live.net.isna().all()
-    data.loc[data.day >= details.day.min(), ["net", "next_return"]] = .08
+    data.loc[data.day >= details.day.min(), ["net", "next_return", "marked_net"]] = .08
     other, signals, _ = evaluate(data, dates)
     pd.testing.assert_frame_equal(report[report.阶段 == "验证"], other[other.阶段 == "验证"])
     pd.testing.assert_frame_equal(details[["code", "模型"]], signals[["code", "模型"]])
@@ -81,21 +101,47 @@ def test_holdout_isolation():
 
 def test_book_follows_validation_average_net():
     report = pd.DataFrame([
-        {"阶段": "验证", "目标": "强势", "模型": "逻辑回归", "平均净收益%": 1.05, "净胜率%": 47.9},
-        {"阶段": "验证", "目标": "强势", "模型": "放量波动", "平均净收益%": 1.09, "净胜率%": 52.0},
-        {"阶段": "验证", "目标": "盈利", "模型": "逻辑回归", "平均净收益%": -0.78, "净胜率%": 41.7},
-        {"阶段": "测试", "目标": "强势", "模型": "逻辑回归", "平均净收益%": 1.62, "净胜率%": 51.0},
-        {"阶段": "测试", "目标": "强势", "模型": "放量波动", "平均净收益%": 1.02, "净胜率%": 48.5},
-        {"阶段": "测试", "目标": "盈利", "模型": "逻辑回归", "平均净收益%": 1.77, "净胜率%": 51.1},
+        {"阶段": "验证", "目标": "风控盈利", "模型": "岭回归", "平均净收益%": 1.05, "净胜率%": 47.9, "收盘近跌停": 0},
+        {"阶段": "验证", "目标": "风控盈利", "模型": "低波缩量", "平均净收益%": 1.09, "净胜率%": 52.0, "收盘近跌停": 0},
+        {"阶段": "验证", "目标": "盈利", "模型": "岭回归", "平均净收益%": -0.78, "净胜率%": 41.7, "收盘近跌停": 2},
+        {"阶段": "测试", "目标": "风控盈利", "模型": "岭回归", "平均净收益%": 1.62, "净胜率%": 51.0, "收盘近跌停": 0},
+        {"阶段": "测试", "目标": "风控盈利", "模型": "低波缩量", "平均净收益%": 1.02, "净胜率%": 48.5, "收盘近跌停": 0},
+        {"阶段": "测试", "目标": "盈利", "模型": "岭回归", "平均净收益%": 1.77, "净胜率%": 51.1, "收盘近跌停": 1},
     ])
     book = chosen_book(report)
-    assert (book.目标, book.模型) == ("强势", "放量波动")
+    assert (book.目标, book.模型) == ("风控盈利", "低波缩量")
 
 
 def test_prefer_average_net_over_rare_hits():
-    chase = {"平均净收益%": -1.12, "净胜率%": 40.1, "涨超5%占比": 11.0}
-    logit = {"平均净收益%": -0.81, "净胜率%": 42.7, "涨超5%占比": 10.0}
-    assert prefer(logit) > prefer(chase)
+    chase = {"平均净收益%": -1.12, "净胜率%": 40.1, "收盘近跌停": 9}
+    ridge = {"平均净收益%": -0.81, "净胜率%": 42.7, "收盘近跌停": 0}
+    assert prefer(ridge) > prefer(chase)
+
+
+def test_upside_elasticity_favors_range_activity_and_positive_closes():
+    from quant.hot_predict import upside_elasticity
+    frame = pd.DataFrame({
+        "day": [1, 1, 1],
+        "volatility": [.01, .03, .02],
+        "range": [.02, .08, .04],
+        "volume_ratio": [.8, 2.0, 1.2],
+        "r1": [-.01, .04, .01],
+        "position": [.2, .9, .6],
+    })
+    score = upside_elasticity(frame)
+    assert score.iloc[1] > score.iloc[2] > score.iloc[0]
+
+
+def test_select_ensemble_models_filters_by_pool_return_and_crash_rate():
+    from quant.hot_predict import select_ensemble_models
+    pool = {"平均净收益%": -0.70, "可估值": 10000, "收盘近跌停": 100}  # 1% crash rate
+    valid = {
+        ("风控盈利", "岭回归"): {"平均净收益%": -0.20, "可估值": 200, "收盘近跌停": 0, "买后缺估值": 0},
+        ("风控盈利", "归一化MACD"): {"平均净收益%": -0.21, "可估值": 200, "收盘近跌停": 20, "买后缺估值": 0},
+        ("风控盈利", "短线反转"): {"平均净收益%": -0.90, "可估值": 200, "收盘近跌停": 0, "买后缺估值": 0},
+    }
+    selected = select_ensemble_models(valid, pool)
+    assert selected == [("风控盈利", "岭回归")]
 
 
 def test_limit_day_excluded():
@@ -121,12 +167,13 @@ def test_all_model_live_returns_top_ten_with_test_win_rate_and_risk_labels():
     data, dates = panel(history())
     report, _, _ = evaluate(data, dates)
     ranked = all_model_live(data, dates, report, count=10)
-    assert set(ranked.模型) == {"逻辑回归", "放量波动", "短线反转", "追涨", "MACD"}
-    assert set(ranked.目标) == {"强势", "盈利", "收涨"}
-    assert set(ranked[ranked.目标 == "收涨"].模型) == {"逻辑回归"}
+    assert set(ranked.模型) == {"岭回归", "树模型", "低波缩量", "短线反转", "归一化MACD", "上行弹性"}
+    assert set(ranked.目标) == {"风控盈利", "盈利", "收涨"}
+    assert set(ranked[ranked.目标 == "收涨"].模型) == {"岭回归", "树模型"}
     assert ranked.groupby(["目标", "模型"]).size().le(10).all()
     assert ranked["测试净胜率%"].notna().all()
     assert set(ranked.风险) <= {"低", "中", "高"}
+    assert not ranked.attrs["ensemble_top"].empty
 
 
 def test_identical_target_lists_are_counted_once():
@@ -248,16 +295,30 @@ def test_strength_replay_does_not_use_future_prices():
 
 def test_observation_list_can_veto_but_not_reselect():
     from quant.hot_predict import observation_list
-    report = pd.DataFrame(dict(阶段=["验证", "验证", "测试", "测试"], 目标="强势",
-                               模型=["放量波动", "追涨"] * 2, 买后缺估值=0))
+    report = pd.DataFrame(dict(阶段=["验证", "验证", "测试", "测试"], 目标="风控盈利",
+                               模型=["低波缩量", "短线反转"] * 2, 买后缺估值=0, 收盘近跌停=0))
     report["平均净收益%"] = [1., .5, -.5, 2.]
     report["净胜率%"] = 50.
-    live = pd.DataFrame(dict(目标=["强势", "强势"], 模型=["放量波动", "追涨"], 排名=[1, 1]))
+    live = pd.DataFrame(dict(目标=["风控盈利", "风控盈利"], 模型=["低波缩量", "短线反转"], 排名=[1, 1]))
     assert observation_list(report, live).empty
     report.loc[2, "平均净收益%"] = .1
-    assert observation_list(report, live).模型.tolist() == ["放量波动"]
+    assert observation_list(report, live).模型.tolist() == ["低波缩量"]
     report.loc[2, "买后缺估值"] = 1
     assert observation_list(report, live).empty
+
+
+def test_write_page_hides_buy_orders_when_gate_failed(tmp_path):
+    from quant.hot_predict import all_model_live, compare_strength, write_page
+    bars = history().assign(name=lambda d: "股" + d.code)
+    data, dates = panel(bars)
+    report, _, live = evaluate(data, dates)
+    ranked = all_model_live(data, dates, report, count=5)
+    comp, _ = compare_strength(data, dates)
+    page = tmp_path / "out.html"
+    write_page(page, live.iloc[:0], report, data, dates, comp, all_ranked=ranked)
+    html = page.read_text(encoding="utf-8")
+    assert "未过门槛 · 仅观察" in html
+    assert "开盘买；开盘达到" not in html
 
 
 def test_sentiment_uses_limit_price_and_changes_stock_scores():
